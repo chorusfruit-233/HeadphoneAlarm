@@ -37,6 +37,14 @@ class TimeUtilsTest {
     // region countdownText
 
     @Test
+    fun countdownWithinOneMinuteNeverShowsZeroMinutes() {
+        val now = 90_000L
+        assertEquals("不到1分钟", TimeUtils.countdownText(now + 1, now))
+        assertEquals("不到1分钟", TimeUtils.countdownText(now + 59_999, now))
+        assertEquals("1分后", TimeUtils.countdownText(now + 60_000, now))
+    }
+
+    @Test
     fun countdownAlreadyPassed() {
         val now = at(2026, Calendar.SEPTEMBER, 20, 10, 0)
         assertEquals("即将响铃", TimeUtils.countdownText(now - 1, now))

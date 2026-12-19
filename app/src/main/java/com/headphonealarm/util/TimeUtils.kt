@@ -21,6 +21,7 @@ object TimeUtils {
         val diff = targetMillis - now
         if (diff <= 0) return "即将响铃"
         val totalMinutes = TimeUnit.MILLISECONDS.toMinutes(diff)
+        if (totalMinutes == 0L) return "不到1分钟"
         val days = totalMinutes / (60 * 24)
         val hours = (totalMinutes % (60 * 24)) / 60
         val minutes = totalMinutes % 60
