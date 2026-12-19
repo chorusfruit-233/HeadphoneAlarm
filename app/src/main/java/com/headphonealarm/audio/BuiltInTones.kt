@@ -10,7 +10,7 @@ import com.headphonealarm.R
  */
 object BuiltInTones {
 
-    data class Tone(val key: String, val name: String, val description: String, @RawRes val resId: Int)
+    data class Tone(val key: String, val name: String, val description: String, @param:RawRes val resId: Int)
 
     val ALL: List<Tone> = listOf(
         Tone("tone_gentle", "晨曦", "柔和渐起的钟琴音", R.raw.tone_gentle),

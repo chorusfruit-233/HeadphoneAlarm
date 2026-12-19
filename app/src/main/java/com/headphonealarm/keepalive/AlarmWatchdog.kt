@@ -1,5 +1,6 @@
 package com.headphonealarm.keepalive
 
+import com.headphonealarm.BuildConfig
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -7,6 +8,7 @@ import android.os.SystemClock
 import android.util.Log
 import java.util.ArrayDeque
 import java.util.concurrent.FutureTask
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
@@ -14,22 +16,24 @@ import kotlin.system.exitProcess
 /** A Shizuku UserService that waits for Binder death without polling the app process. */
 class AlarmWatchdog : IAlarmWatchdog.Stub() {
     private val lock = Any()
-    private val worker = ScheduledThreadPoolExecutor(1)
+    private val worker = ScheduledThreadPoolExecutor(1).apply {
+        removeOnCancelPolicy = true
+        setKeepAliveTime(30, TimeUnit.SECONDS)
+        allowCoreThreadTimeOut(true)
+    }
     private val attempts = ArrayDeque<Long>()
     private var backend: IBinder? = null
     private var registration: Registration? = null
 
-    init {
-        worker.schedule({
-            synchronized(lock) {
-                if (registration == null) destroy()
-            }
-        }, ATTACH_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-    }
+    private var pending: ScheduledFuture<*>? = worker.schedule({
+        synchronized(lock) {
+            if (registration == null) destroy()
+        }
+    }, ATTACH_TIMEOUT_SECONDS, TimeUnit.SECONDS)
 
     private inner class Registration(val uid: Int, val pid: Int, val binder: IBinder) : IBinder.DeathRecipient {
         override fun binderDied() {
-            worker.schedule({ recover(this, retry = false) }, SETTLE_SECONDS, TimeUnit.SECONDS)
+            schedule(this, SETTLE_SECONDS) { recover(this, retry = false) }
         }
     }
 
@@ -45,6 +49,8 @@ class AlarmWatchdog : IAlarmWatchdog.Stub() {
                 check(currentBackend == shizukuBackend && currentBackend.isBinderAlive)
             }
             appLifetime.linkToDeath(caller, 0)
+            pending?.cancel(false)
+            pending = null
             val previous = registration
             registration = caller
             previous?.let { runCatching { it.binder.unlinkToDeath(it, 0) } }
@@ -62,11 +68,19 @@ class AlarmWatchdog : IAlarmWatchdog.Stub() {
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val exits = command("/system/bin/dumpsys", "-t", "5", "activity", "exit-info", PACKAGE)
-                if (exits == null || "dumpsys activity exit-info" !in exits ||
-                    RecoveryPolicy.userStoppedProcess(exits, dead.uid, dead.pid)
-                ) {
-                    stopIfCurrent(dead, "Process was stopped by the user or exit information was unavailable")
-                    return
+                val exit = exits?.let { RecoveryPolicy.processExit(it, dead.uid, dead.pid) }
+                when (exit) {
+                    RecoveryPolicy.ProcessExit.USER_STOP -> {
+                        stopIfCurrent(dead, "Process was stopped by the user")
+                        return
+                    }
+                    RecoveryPolicy.ProcessExit.OTHER -> Unit
+                    else -> {
+                        // Android may not have committed this PID's exit record yet.
+                        if (retry) stopIfCurrent(dead, "Could not verify the reason the process exited")
+                        else schedule(dead, SETTLE_SECONDS) { recover(dead, retry = true) }
+                        return
+                    }
                 }
             }
             if (!isCurrent(dead)) return
@@ -87,15 +101,23 @@ class AlarmWatchdog : IAlarmWatchdog.Stub() {
             )
             if (result == null || result.lineSequence().any { it.startsWith("Error:") }) {
                 if (retry) stopIfCurrent(dead, "Android rejected the service start")
-                else worker.schedule({ recover(dead, retry = true) }, SETTLE_SECONDS, TimeUnit.SECONDS)
+                else schedule(dead, SETTLE_SECONDS) { recover(dead, retry = true) }
             } else {
-                worker.schedule({
+                schedule(dead, ATTACH_TIMEOUT_SECONDS) {
                     stopIfCurrent(dead, "The restarted service did not attach")
-                }, ATTACH_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                }
             }
         } catch (error: Exception) {
             Log.w(TAG, "Could not recover the foreground service", error)
             stopIfCurrent(dead, "Recovery failed")
+        }
+    }
+
+    private fun schedule(dead: Registration, delaySeconds: Long, action: () -> Unit) {
+        synchronized(lock) {
+            if (registration !== dead) return
+            pending?.cancel(false)
+            pending = worker.schedule(action, delaySeconds, TimeUnit.SECONDS)
         }
     }
 
@@ -136,7 +158,7 @@ class AlarmWatchdog : IAlarmWatchdog.Stub() {
 
     private companion object {
         const val TAG = "AlarmWatchdog"
-        const val PACKAGE = "com.headphonealarm"
+        const val PACKAGE = BuildConfig.APPLICATION_ID
         const val SETTLE_SECONDS = 2L
         const val ATTACH_TIMEOUT_SECONDS = 60L
         const val RESTART_WINDOW_MS = 120_000L

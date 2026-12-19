@@ -23,7 +23,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -51,12 +55,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -84,7 +90,7 @@ class AlarmRingActivity : ComponentActivity() {
                 val backdrop = LocalAppBackdrop.current
                 var hasShownRing by remember { mutableStateOf(false) }
                 var startupTimedOut by remember { mutableStateOf(false) }
-                LaunchedEffect(ringState) {
+                LaunchedEffect(ringState != null) {
                     if (ringState != null) hasShownRing = true
                     else if (hasShownRing) finish()
                 }
@@ -98,12 +104,7 @@ class AlarmRingActivity : ComponentActivity() {
                     }
                 }
 
-                // 闹钟结束后自动退出，避免留下空白页
-                if (ringState == null) {
-                    BackHandler { }
-                } else {
-                    BackHandler { /* 响铃中屏蔽返回键，必须显式操作 */ }
-                }
+                BackHandler(enabled = !startupTimedOut) { /* 仅通过界面操作停止正在响铃的闹钟。 */ }
 
                 Box(
                     modifier = Modifier
@@ -130,22 +131,23 @@ class AlarmRingActivity : ComponentActivity() {
                         }
                     } else {
                         RingContent(
-                            alarmId = current.alarmId,
+                            onBoost = { AlarmRingService.boost(this@AlarmRingActivity, current) },
                             timeText = current.timeText,
                             label = current.label,
                             statusText = current.statusText,
                             viaHeadphone = current.viaHeadphone,
+                            playing = current.playing,
                             snoozeMinutes = current.snoozeMinutes,
                             volumeProgress = current.volumeProgress,
                             rampSeconds = current.rampSeconds,
                             maxVolumePercent = current.maxVolumePercent,
                             onSnooze = {
-                                AlarmRingService.snooze(this@AlarmRingActivity, current.alarmId)
+                                AlarmRingService.snooze(this@AlarmRingActivity, current)
                                 // Only the service knows whether AlarmManager accepted the snooze.
                                 // On failure it keeps ringing and publishes a retryable error here.
                             },
                             onStop = {
-                                AlarmRingService.stop(this@AlarmRingActivity, current.alarmId)
+                                AlarmRingService.stop(this@AlarmRingActivity, current)
                             }
                         )
                     }
@@ -177,12 +179,7 @@ class AlarmRingActivity : ComponentActivity() {
     }
 
     companion object {
-        /**
-         * 由 [com.headphonealarm.receiver.AlarmReceiver] 直接拉起全屏响铃界面。
-         *
-         * 作为前台服务 fullScreenIntent 的兜底：部分 ROM（尤其小米/HyperOS）会拦截
-         * 通知的全屏意图，但精确闹钟触发的广播允许直接从后台启动 Activity。
-         */
+        /** 在服务验证本次闹钟后尝试直接展示，系统限制后台启动时由全屏通知接管。 */
         fun launchFromAlarm(context: Context, alarmId: Long) {
             runCatching {
                 val intent = Intent(context, AlarmRingActivity::class.java)
@@ -200,11 +197,12 @@ class AlarmRingActivity : ComponentActivity() {
 
 @Composable
 private fun RingContent(
-    alarmId: Long,
+    onBoost: () -> Unit,
     timeText: String,
     label: String,
     statusText: String,
     viaHeadphone: Boolean,
+    playing: Boolean,
     snoozeMinutes: Int,
     volumeProgress: Float,
     rampSeconds: Int,
@@ -212,6 +210,127 @@ private fun RingContent(
     onSnooze: () -> Unit,
     onStop: () -> Unit
 ) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .safeDrawingPadding()
+            .padding(horizontal = 24.dp, vertical = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        // Keep the controls outside the scrolling area, even with large fonts or in landscape.
+        Column(
+            modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            RingPulse(viaHeadphone)
+            BasicText(
+                text = timeText,
+                maxLines = 1,
+                autoSize = TextAutoSize.StepBased(minFontSize = 24.sp, maxFontSize = 76.sp),
+                style = MaterialTheme.typography.displayLarge.copy(
+                    fontWeight = FontWeight.Light,
+                    lineHeight = androidx.compose.ui.unit.TextUnit.Unspecified,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            )
+
+            if (label.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = label,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+            }
+
+            Spacer(Modifier.height(18.dp))
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f), CircleShape)
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Icon(
+                    imageVector = when {
+                        viaHeadphone -> Icons.Filled.Headphones
+                        playing -> Icons.Filled.Speaker
+                        else -> Icons.Filled.Timer
+                    },
+                    contentDescription = null,
+                    tint = if (viaHeadphone) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (viaHeadphone) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            if (playing && rampSeconds > 0) {
+                Spacer(Modifier.height(20.dp))
+                VolumeRampIndicator(
+                    progress = volumeProgress,
+                    rampSeconds = rampSeconds,
+                    maxVolumePercent = maxVolumePercent
+                )
+            }
+
+            if (viaHeadphone && playing) {
+                Spacer(Modifier.height(16.dp))
+                val context = LocalContext.current
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = onBoost) { Text("立即升至设定音量") }
+                    TextButton(onClick = {
+                        runCatching { context.startActivity(Intent(Settings.ACTION_SOUND_SETTINGS)) }
+                    }) { Text("声音设置") }
+                }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        Button(
+            onClick = onSnooze,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.secondary,
+                contentColor = MaterialTheme.colorScheme.onSecondary
+            )
+        ) {
+            Icon(Icons.Filled.Snooze, contentDescription = null)
+            Spacer(Modifier.size(10.dp))
+            Text("贪睡 $snoozeMinutes 分钟", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        Button(
+            onClick = onStop,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f),
+                contentColor = MaterialTheme.colorScheme.onSurface
+            )
+        ) {
+            Icon(Icons.Filled.AlarmOff, contentDescription = null)
+            Spacer(Modifier.size(10.dp))
+            Text("关闭闹钟", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+@Composable
+private fun RingPulse(viaHeadphone: Boolean) {
     val transition = rememberInfiniteTransition(label = "ring")
     val pulse by transition.animateFloat(
         initialValue = 0.96f,
@@ -232,151 +351,27 @@ private fun RingContent(
         label = "glow"
     )
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 28.dp, vertical = 64.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
+    Box(
+        modifier = Modifier.size(128.dp).graphicsLayer {
+            scaleX = pulse
+            scaleY = pulse
+        },
+        contentAlignment = Alignment.Center
     ) {
         Box(
-            modifier = Modifier
-                .size(140.dp)
-                .scale(pulse)
+            Modifier.matchParentSize()
+                .graphicsLayer { alpha = glowAlpha }
                 .background(
-                    Brush.radialGradient(
-                        listOf(MaterialTheme.colorScheme.primary.copy(alpha = glowAlpha), Color.Transparent),
-                    ),
-                    shape = CircleShape
-                ),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = if (viaHeadphone) Icons.Filled.Headphones else Icons.Filled.Timer,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(64.dp)
-            )
-        }
-
-        Spacer(Modifier.height(18.dp))
-
-        Text(
-            text = timeText,
-            fontSize = 76.sp,
-            lineHeight = 84.sp,
-            fontWeight = FontWeight.Light,
-            color = MaterialTheme.colorScheme.onSurface
-        )
-
-        if (label.isNotBlank()) {
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.secondary
-            )
-        }
-
-        Spacer(Modifier.height(18.dp))
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f), CircleShape)
-                .padding(horizontal = 16.dp, vertical = 8.dp)
-        ) {
-            Icon(
-                imageVector = if (viaHeadphone) Icons.Filled.Headphones else Icons.Filled.Speaker,
-                contentDescription = null,
-                tint = if (viaHeadphone) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(16.dp)
-            )
-            Text(
-                text = statusText,
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (viaHeadphone) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center
-            )
-        }
-
-        if (rampSeconds > 0) {
-            Spacer(Modifier.height(28.dp))
-            VolumeRampIndicator(
-                progress = volumeProgress,
-                rampSeconds = rampSeconds,
-                maxVolumePercent = maxVolumePercent
-            )
-        }
-
-        Spacer(Modifier.height(44.dp))
-
-        Button(
-            onClick = onSnooze,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(60.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = MaterialTheme.colorScheme.secondary,
-                contentColor = MaterialTheme.colorScheme.onSecondary
-            )
-        ) {
-            Icon(Icons.Filled.Snooze, contentDescription = null)
-            Spacer(Modifier.size(10.dp))
-            Text("贪睡 $snoozeMinutes 分钟", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-        }
-
-        Spacer(Modifier.height(14.dp))
-
-        Button(
-            onClick = onStop,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(60.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f),
-                contentColor = MaterialTheme.colorScheme.onSurface
-            )
-        ) {
-            Icon(Icons.Filled.AlarmOff, contentDescription = null)
-            Spacer(Modifier.size(10.dp))
-            Text("关闭闹钟", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-        }
-
-        Spacer(Modifier.height(28.dp))
-
-        Text(
-            text = if (viaHeadphone) "声音仅在耳机中播放" else "请注意当前音频输出状态",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-
-        // 系统“媒体音量安全”会在耳机输出过大时自动压低；以下两个入口分别应对“本次强制拉满”与“永久关闭”
-        Spacer(Modifier.height(2.dp))
-        val ctx = LocalContext.current
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            TextButton(onClick = { AlarmRingService.boost(ctx, alarmId) }) {
-                Text(
-                    "音量偏小？点按用最大",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary
+                    Brush.radialGradient(listOf(MaterialTheme.colorScheme.primary, Color.Transparent)),
+                    CircleShape
                 )
-            }
-            TextButton(onClick = {
-                runCatching {
-                    ctx.startActivity(
-                        Intent(Settings.ACTION_SOUND_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    )
-                }
-            }) {
-                Text(
-                    "关闭系统限音量",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
+        )
+        Icon(
+            imageVector = if (viaHeadphone) Icons.Filled.Headphones else Icons.Filled.Timer,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(60.dp)
+        )
     }
 }
 
@@ -428,8 +423,11 @@ private fun VolumeRampIndicator(
         ) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(animated)
-                    .fillMaxHeight()
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        transformOrigin = TransformOrigin(0f, 0.5f)
+                        scaleX = animated
+                    }
                     .clip(CircleShape)
                     .background(Brush.horizontalGradient(listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.secondary)))
             )

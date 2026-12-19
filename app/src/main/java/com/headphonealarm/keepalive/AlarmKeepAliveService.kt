@@ -1,5 +1,6 @@
 package com.headphonealarm.keepalive
 
+import com.headphonealarm.BuildConfig
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -11,6 +12,7 @@ import android.content.ServiceConnection
 import android.content.pm.ServiceInfo
 import android.os.Binder
 import android.os.Build
+import android.os.DeadObjectException
 import android.os.IBinder
 import android.os.Process
 import android.util.Log
@@ -29,14 +31,19 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
 
 class AlarmKeepAliveService : Service() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val lifetime = Binder()
+    private val recoveryRequested = CompletableDeferred<Unit>()
+    private var monitoringBackend: IBinder? = null
+    private var detachWatchdog: (() -> Unit)? = null
     private var monitoring: Job? = null
     private var stoppedStatus = WatchdogStatus.IDLE
 
@@ -44,15 +51,16 @@ class AlarmKeepAliveService : Service() {
         val action = intent?.action
         when (action) {
             ACTION_DISABLE -> alarmApp.shizukuKeepAlive.setKeepAliveEnabled(false)
-            ACTION_START, ACTION_RECOVER -> if (monitoring == null) {
-                beginMonitoring(recovery = action == ACTION_RECOVER)
+            ACTION_START, ACTION_RECOVER -> {
+                if (action == ACTION_RECOVER) recoveryRequested.complete(Unit)
+                if (monitoring == null) beginMonitoring()
             }
             else -> if (monitoring == null) stopSelf(startId)
         }
         return START_NOT_STICKY
     }
 
-    private fun beginMonitoring(recovery: Boolean) {
+    private fun beginMonitoring() {
         val keepAlive = alarmApp.shizukuKeepAlive
         keepAlive.updateWatchdog(WatchdogStatus.STARTING)
         try {
@@ -79,47 +87,71 @@ class AlarmKeepAliveService : Service() {
                     stoppedStatus = WatchdogStatus.FAILED
                     return@launch
                 }
-                watchWithShizuku(recovery)
+                watchWithShizuku()
+            } catch (error: DeadObjectException) {
+                stoppedStatus = if (Shizuku.pingBinder()) WatchdogStatus.FAILED else WatchdogStatus.IDLE
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
                 Log.w(TAG, "Could not monitor the app with Shizuku", error)
                 stoppedStatus = WatchdogStatus.FAILED
             } finally {
-                stopSelf()
+                if (scope.isActive) stopSelf()
             }
         }
     }
 
-    private suspend fun watchWithShizuku(recovery: Boolean) {
+    private suspend fun watchWithShizuku() {
+        val backend = Shizuku.getBinder() ?: throw DeadObjectException()
+        monitoringBackend = backend
         val user = Process.myUid() / UID_RANGE_PER_USER
         val args = Shizuku.UserServiceArgs(ComponentName(this, AlarmWatchdog::class.java))
             .processNameSuffix("alarm_watchdog")
             .tag("alarm-watchdog-$user")
-            .version(1)
+            .version(BuildConfig.VERSION_CODE)
             .daemon(true)
         val connected = CompletableDeferred<IAlarmWatchdog>()
         val disconnected = CompletableDeferred<Unit>()
+        fun notifyDisconnect() {
+            connected.completeExceptionally(DeadObjectException())
+            disconnected.complete(Unit)
+        }
+        val onBackendDeath = Shizuku.OnBinderDeadListener { notifyDisconnect() }
         val connection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName, binder: IBinder) {
                 connected.complete(IAlarmWatchdog.Stub.asInterface(binder))
             }
 
             override fun onServiceDisconnected(name: ComponentName) {
-                connected.cancel()
-                disconnected.complete(Unit)
+                notifyDisconnect()
             }
         }
 
+        Shizuku.addBinderDeadListener(onBackendDeath)
+        detachWatchdog = {
+            Shizuku.removeBinderDeadListener(onBackendDeath)
+            // Removing the tagged service on a replacement backend could tear down its new guard.
+            if (Shizuku.getBinder() == backend) {
+                runCatching { Shizuku.unbindUserService(args, null, true) }
+                    .onFailure { Log.d(TAG, "Shizuku UserService was already unavailable", it) }
+            }
+            runCatching { Shizuku.unbindUserService(args, connection, false) }
+                .onFailure { Log.d(TAG, "Shizuku connection was already unavailable", it) }
+        }
         try {
             Shizuku.bindUserService(args, connection)
             val watchdog = withTimeoutOrNull(CONNECTION_TIMEOUT_MS) { connected.await() }
                 ?: error("Timed out connecting to the Shizuku UserService")
-            val backend = Shizuku.getBinder() ?: error("Shizuku is no longer running")
+            if (Shizuku.getBinder() != backend) throw DeadObjectException()
             withContext(Dispatchers.IO) { watchdog.observe(lifetime, backend) }
             alarmApp.shizukuKeepAlive.updateWatchdog(WatchdogStatus.ACTIVE)
             getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification(active = true))
-            if (recovery) {
+            // The app UI and Shizuku can start the same Service in either order.
+            val shouldRestore = select<Boolean> {
+                disconnected.onAwait { false }
+                recoveryRequested.onAwait { true }
+            }
+            if (shouldRestore) {
                 try {
                     withContext(Dispatchers.IO) { alarmApp.alarmOperations.rescheduleAll() }
                     Log.i(TAG, "Restored alarm schedules after recovery")
@@ -132,11 +164,14 @@ class AlarmKeepAliveService : Service() {
             disconnected.await()
             stoppedStatus = if (Shizuku.pingBinder()) WatchdogStatus.FAILED else WatchdogStatus.IDLE
         } finally {
-            runCatching { Shizuku.unbindUserService(args, null, true) }
-                .onFailure { Log.d(TAG, "Shizuku UserService was already unavailable", it) }
-            runCatching { Shizuku.unbindUserService(args, connection, false) }
-                .onFailure { Log.d(TAG, "Shizuku connection was already unavailable", it) }
+            disconnectWatchdog()
         }
+    }
+
+    private fun disconnectWatchdog() {
+        val detach = detachWatchdog
+        detachWatchdog = null
+        detach?.invoke()
     }
 
     private fun notification(active: Boolean): Notification {
@@ -163,8 +198,15 @@ class AlarmKeepAliveService : Service() {
 
     override fun onDestroy() {
         scope.cancel()
+        // A pending Binder call may finish after onDestroy. Release this instance's connection now.
+        disconnectWatchdog()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        alarmApp.shizukuKeepAlive.updateWatchdog(stoppedStatus)
+        val keepAlive = alarmApp.shizukuKeepAlive
+        keepAlive.updateWatchdog(stoppedStatus)
+        val currentBackend = Shizuku.getBinder()
+        if (currentBackend != null && monitoringBackend != null && monitoringBackend != currentBackend) {
+            keepAlive.startWatchdogIfRequested()
+        }
         super.onDestroy()
     }
 

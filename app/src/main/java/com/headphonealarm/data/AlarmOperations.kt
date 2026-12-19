@@ -23,13 +23,39 @@ class AlarmOperations(
     private val scheduler: AlarmScheduler
 ) {
     private val mutex = Mutex()
+    private val fireWrites = PendingFireWrites(repository::upsert) { id, error ->
+        Log.w(TAG, "闹钟触发已验证，记账写入将重试 id=$id", error)
+    }
     private val _failedScheduleIds = MutableStateFlow<Set<Long>>(emptySet())
+    private val pendingRegularCancellations = mutableSetOf<AlarmItem>()
     /** Persistence may succeed even if the OS refuses to register/cancel an alarm. */
     val failedScheduleIds: StateFlow<Set<Long>> = _failedScheduleIds.asStateFlow()
 
-    private fun reportSchedule(id: Long, success: Boolean) {
-        _failedScheduleIds.value = if (success) _failedScheduleIds.value - id
-        else _failedScheduleIds.value + id
+    private val failedRegular = mutableSetOf<Long>()
+    private val failedSnooze = mutableSetOf<Long>()
+
+    private fun reportSchedule(id: Long, regular: Boolean? = null, snooze: Boolean? = null) {
+        regular?.let { if (it) failedRegular.remove(id) else failedRegular.add(id) }
+        snooze?.let { if (it) failedSnooze.remove(id) else failedSnooze.add(id) }
+        publishFailures()
+    }
+
+    private fun publishFailures() {
+        _failedScheduleIds.value = failedRegular + failedSnooze + fireWrites.ids + pendingRegularCancellations.map { it.id }
+    }
+
+    private suspend fun effectiveAlarm(id: Long): AlarmItem? {
+        val stored = repository.getById(id)
+        if (id !in fireWrites.ids) return stored
+        val alarm = stored?.let { fireWrites.effective(it) }
+        if (stored == null) fireWrites.forget(id)
+        publishFailures()
+        return alarm
+    }
+
+    private suspend fun saveUserChange(alarm: AlarmItem) {
+        repository.upsert(alarm)
+        fireWrites.forget(alarm.id)
     }
 
     suspend fun create(item: AlarmItem): Long = committed {
@@ -37,97 +63,109 @@ class AlarmOperations(
             System.currentTimeMillis(),
             (repository.alarms.first().maxOfOrNull { it.id } ?: 0L) + 1L
         )
-        val newItem = item.copy(id = nextId, snoozedUntil = null, consumedByFire = false)
+        val newItem = item.copy(id = nextId, snoozedUntil = null, consumedByFire = false).newRegularSchedule()
         repository.upsert(newItem)
-        if (newItem.enabled) reportSchedule(newItem.id, scheduler.schedule(newItem))
+        if (newItem.enabled) reportSchedule(newItem.id, regular = scheduler.schedule(newItem))
         newItem.id
     }
 
     suspend fun save(item: AlarmItem, preserveEnabled: Boolean = false) = committed {
-        val old = repository.getById(item.id)
+        val old = checkNotNull(effectiveAlarm(item.id)) { "闹钟已被删除" }
         // Editing an alarm invalidates any pending snooze, including an already-consumed
         // one-shot alarm whose regular enabled switch is now off.
         val current = item.copy(
-            enabled = if (preserveEnabled && old != null) old.enabled else item.enabled,
+            enabled = if (preserveEnabled) old.enabled else item.enabled,
+            regularGeneration = old.regularGeneration,
             snoozedUntil = null,
             consumedByFire = false
-        )
-        repository.upsert(current)
-        val snoozeCancelled = scheduler.cancelSnooze(current)
-        val regularUpdated = if (current.enabled) scheduler.schedule(current) else scheduler.cancelRegular(current)
-        reportSchedule(current.id, snoozeCancelled && regularUpdated)
-        if (old?.ringtoneUri != current.ringtoneUri) cleanupUnreferenced(listOfNotNull(old?.ringtoneUri))
+        ).newRegularSchedule()
+        replaceAlarm(old, current)
+        if (old.ringtoneUri != current.ringtoneUri) cleanupUnreferenced(listOfNotNull(old.ringtoneUri))
     }
 
     suspend fun setEnabled(id: Long, enabled: Boolean) = committed {
-        val old = repository.getById(id) ?: return@committed
-        val current = old.copy(enabled = enabled, snoozedUntil = null, consumedByFire = false)
-        repository.upsert(current)
+        val old = effectiveAlarm(id) ?: return@committed
+        val current = old.copy(enabled = enabled, snoozedUntil = null, consumedByFire = false).newRegularSchedule()
+        replaceAlarm(old, current)
+    }
+
+    private suspend fun replaceAlarm(old: AlarmItem, current: AlarmItem) {
+        saveUserChange(current)
+        val regularUpdated = updateRegular(old, current)
         val snoozeCancelled = scheduler.cancelSnooze(current)
-        val regularUpdated = if (enabled) scheduler.schedule(current) else scheduler.cancelRegular(current)
-        reportSchedule(id, snoozeCancelled && regularUpdated)
+        reportSchedule(current.id, regular = regularUpdated, snooze = snoozeCancelled)
+    }
+
+    private fun cancelRegular(alarm: AlarmItem): Boolean {
+        val cancelled = scheduler.cancelRegular(alarm)
+        if (cancelled) pendingRegularCancellations.remove(alarm) else pendingRegularCancellations.add(alarm)
+        return cancelled
+    }
+
+    private fun updateRegular(old: AlarmItem, current: AlarmItem): Boolean {
+        // Re-registering the same occurrence replaces it atomically in AlarmManager.
+        val scheduled = !current.enabled || scheduler.schedule(current)
+        val needsCancel = !current.enabled || old.regularGeneration != current.regularGeneration
+        val cancelled = !needsCancel || cancelRegular(old)
+        return scheduled && cancelled
     }
 
     suspend fun delete(id: Long) = committed {
-        val old = repository.getById(id) ?: return@committed
+        val old = effectiveAlarm(id) ?: return@committed
         repository.remove(id)
-        reportSchedule(id, scheduler.cancel(old))
+        fireWrites.forget(id)
+        val regularCancelled = cancelRegular(old)
+        val snoozeCancelled = scheduler.cancelSnooze(old)
+        reportSchedule(id, regular = regularCancelled, snooze = snoozeCancelled)
         cleanupUnreferenced(listOfNotNull(old.ringtoneUri))
     }
 
-    suspend fun rescheduleAll() = committed {
-        val failed = scheduler.rescheduleAll(repository).toMutableSet()
+    suspend fun rescheduleAll(wallClockChanged: Boolean = false) = committed {
         val now = System.currentTimeMillis()
-        repository.alarms.first().forEach { alarm ->
+        val stored = repository.alarms.first().map { fireWrites.effective(it) }
+        val recovered = stored.map { old ->
+            val regular = old.restoreRegular(now, wallClockChanged)
+            if (old.snoozedUntil != null && old.activeSnoozeTime(now) == null) regular.copy(snoozedUntil = null)
+            else regular
+        }
+        // Commit all recovered tokens before an immediately due alarm can be delivered.
+        val changed = recovered.filterIndexed { index, item -> item != stored[index] }
+        if (changed.isNotEmpty()) {
+            repository.updateSchedules(changed)
+            changed.forEach { fireWrites.forget(it.id) }
+        }
+        val deletedSnoozes = failedSnooze - stored.map { it.id }.toSet()
+        failedSnooze.clear()
+        failedRegular.clear()
+        pendingRegularCancellations.toList().forEach(::cancelRegular)
+        recovered.forEachIndexed { index, alarm ->
+            val regularUpdated = updateRegular(stored[index], alarm)
             val until = alarm.snoozedUntil
             val trigger = alarm.snoozeTriggerTime(now)
-            val snoozeUpdated = if (until != null && trigger != null) {
-                // OS 触发时间可以补偿延误，但 Intent 的令牌始终是原始持久化时间。
-                scheduler.scheduleSnooze(alarm, trigger, until)
-            } else {
-                // 无记录时也取消残留系统 PendingIntent；不可恢复的旧贪睡清除记录。
-                if (until != null) repository.setSnoozedUntil(alarm.id, null)
-                scheduler.cancelSnooze(alarm)
-            }
-            if (!snoozeUpdated) failed.add(alarm.id)
+            val snoozeUpdated = if (until != null && trigger != null) scheduler.scheduleSnooze(alarm, trigger, until)
+                else scheduler.cancelSnooze(alarm)
+            if (!regularUpdated) failedRegular.add(alarm.id)
+            if (!snoozeUpdated) failedSnooze.add(alarm.id)
         }
-        // A failed deletion has no repository row, but its old OS alarm still needs cancelling.
-        val storedIds = repository.alarms.first().mapTo(mutableSetOf()) { it.id }
-        (_failedScheduleIds.value - storedIds).forEach { id ->
-            if (!scheduler.cancel(AlarmItem(id = id, hour = 0, minute = 0))) failed.add(id)
+        // Deleted rows can still have a snooze cancellation waiting for retry.
+        deletedSnoozes.forEach { id ->
+            if (!scheduler.cancelSnooze(AlarmItem(id = id, hour = 0, minute = 0))) failedSnooze.add(id)
         }
-        _failedScheduleIds.value = failed
+        publishFailures()
     }
 
-    /** A fired snapshot must not undo a newer edit or manual toggle. */
-    suspend fun recordFire(fired: AlarmItem) = committed {
-        val current = repository.getById(fired.id) ?: return@committed
-        if (fired.repeatDays.isEmpty()) {
-            // The user may have pressed snooze before this asynchronous accounting runs.
-            // Ignore only that bookkeeping field, not an actual edit or manual toggle.
-            if (current.copy(
-                    snoozedUntil = fired.snoozedUntil,
-                    consumedByFire = fired.consumedByFire
-                ) == fired && current.enabled
-            ) {
-                repository.upsert(current.copy(enabled = false, consumedByFire = true))
-                reportSchedule(current.id, scheduler.cancelRegular(current))
-            }
-        } else if (current.enabled) {
-            reportSchedule(current.id, scheduler.schedule(current))
-        }
-    }
-
-    suspend fun rescheduleRepeatedFire(id: Long) = committed {
-        val current = repository.getById(id) ?: return@committed
-        if (current.enabled && current.repeatDays.isNotEmpty()) {
-            reportSchedule(id, scheduler.schedule(current))
-        }
+    /** Read, validate and consume the exact occurrence in the same transaction as UI changes. */
+    suspend fun consumeRegular(id: Long, generation: Long): AlarmItem? = committed {
+        val old = effectiveAlarm(id) ?: return@committed null
+        val current = old.afterRegularFire(generation, System.currentTimeMillis()) ?: return@committed null
+        fireWrites.writeConsumed(old, current)
+        reportSchedule(id, regular = updateRegular(old, current))
+        current
     }
 
     /** Store first, then register. Roll back a failed registration so no phantom snooze is shown. */
     suspend fun snooze(fired: AlarmItem): Long? = committed {
-        val current = repository.getById(fired.id) ?: return@committed null
+        val current = effectiveAlarm(fired.id) ?: return@committed null
         if (current.copy(
                 enabled = fired.enabled,
                 snoozedUntil = fired.snoozedUntil,
@@ -137,9 +175,9 @@ class AlarmOperations(
             return@committed null
         }
         val until = System.currentTimeMillis() + fired.snoozeMinutes.coerceIn(1, 60) * 60_000L
-        repository.setSnoozedUntil(fired.id, until)
+        saveUserChange(current.copy(snoozedUntil = until))
         if (!scheduler.scheduleSnooze(current, until)) {
-            repository.setSnoozedUntil(fired.id, current.snoozedUntil)
+            saveUserChange(current)
             // 新旧贪睡共享 PendingIntent 身份。失败后要还原旧触发及其原始令牌，
             // 不能只恢复磁盘记录，否则 OS 中可能仍有携带新令牌的旧闹钟。
             val restored = current.snoozedUntil?.let { oldUntil ->
@@ -147,32 +185,29 @@ class AlarmOperations(
                     scheduler.scheduleSnooze(current, trigger, oldUntil)
                 } ?: scheduler.cancelSnooze(current)
             } ?: scheduler.cancelSnooze(current)
-            reportSchedule(fired.id, restored)
+            reportSchedule(fired.id, snooze = restored)
             return@committed null
         }
-        reportSchedule(fired.id, true)
+        reportSchedule(fired.id, snooze = true)
         until
     }
 
     /** A stale/cancelled PendingIntent must not ring an edited, disabled or deleted alarm. */
-    suspend fun consumeSnooze(id: Long, until: Long): AlarmItem? = committed {
+    suspend fun consumeSnooze(id: Long, until: Long, receivedAt: Long = System.currentTimeMillis()): AlarmItem? = committed {
         if (until <= 0L) return@committed null
-        val current = repository.getById(id) ?: return@committed null
-        val now = System.currentTimeMillis()
-        if (current.snoozedUntil != until || current.activeSnoozeTime(now) == null ||
-            until > now + SNOOZE_EARLY_TOLERANCE_MS
-        ) return@committed null
-        repository.setSnoozedUntil(id, null)
-        reportSchedule(id, scheduler.cancelSnooze(current))
-        current.copy(snoozedUntil = null)
+        val current = effectiveAlarm(id) ?: return@committed null
+        val consumed = current.afterSnoozeFire(until, receivedAt) ?: return@committed null
+        fireWrites.writeConsumed(current, consumed)
+        reportSchedule(id, snooze = scheduler.cancelSnooze(current))
+        consumed
     }
 
     /** 只撤销本次贪睡；不得误删该 ID 之后产生的新贪睡。 */
     suspend fun cancelSnooze(id: Long, until: Long) = committed {
-        val current = repository.getById(id) ?: return@committed
+        val current = effectiveAlarm(id) ?: return@committed
         if (current.snoozedUntil != until) return@committed
-        repository.setSnoozedUntil(id, null)
-        reportSchedule(id, scheduler.cancelSnooze(current))
+        saveUserChange(current.copy(snoozedUntil = null))
+        reportSchedule(id, snooze = scheduler.cancelSnooze(current))
     }
 
     suspend fun cleanupRingtones(uris: List<String>) = committed {
@@ -193,10 +228,16 @@ class AlarmOperations(
     }
 
     private suspend inline fun <T> committed(crossinline block: suspend () -> T): T =
-        withContext(NonCancellable) { mutex.withLock { block() } }
+        withContext(Dispatchers.IO + NonCancellable) { mutex.withLock { block() } }
 
     private companion object {
         const val TAG = "AlarmOperations"
-        const val SNOOZE_EARLY_TOLERANCE_MS = 60_000L
     }
+}
+
+private const val SNOOZE_EARLY_TOLERANCE_MS = 60_000L
+
+internal fun AlarmItem.afterSnoozeFire(until: Long, receivedAt: Long): AlarmItem? {
+    if (activeSnoozeTime(receivedAt) != until || until > receivedAt + SNOOZE_EARLY_TOLERANCE_MS) return null
+    return copy(snoozedUntil = null)
 }

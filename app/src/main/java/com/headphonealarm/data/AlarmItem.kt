@@ -50,8 +50,34 @@ data class AlarmItem(
     /** 已安排的贪睡目标时间；与普通重复闹钟可以同时存在。 */
     val snoozedUntil: Long? = null,
     /** 区分触发后自动关闭的一次性闹钟与用户手动关闭的闹钟。 */
-    val consumedByFire: Boolean = false
+    val consumedByFire: Boolean = false,
+    /** The registered regular occurrence; older rows have neither a date nor a generation. */
+    val regularAt: Long? = null,
+    val regularGeneration: Long = 0
 ) {
+    internal fun newRegularSchedule(now: Long = System.currentTimeMillis()) = copy(
+        regularAt = if (enabled) nextTriggerTime(now) else null,
+        regularGeneration = regularGeneration + 1
+    )
+
+    internal fun restoreRegular(now: Long, wallClockChanged: Boolean): AlarmItem {
+        val justMissed = regularAt != null && regularAt in (now - SNOOZE_RECOVERY_GRACE_MS)..now
+        val target = when {
+            !enabled -> null
+            justMissed && !wallClockChanged -> regularAt
+            else -> nextTriggerTime(now)
+        }
+        if (target == regularAt) return this
+        // A legacy broadcast carries generation zero. Keep it valid while adopting its first date.
+        return copy(regularAt = target, regularGeneration = if (regularAt == null) regularGeneration else regularGeneration + 1)
+    }
+
+    internal fun afterRegularFire(generation: Long, now: Long): AlarmItem? {
+        if (!enabled || generation != regularGeneration) return null
+        val repeats = repeatDays.isNotEmpty()
+        return copy(enabled = repeats, consumedByFire = !repeats)
+            .newRegularSchedule(maxOf(now, regularAt ?: now))
+    }
 
     /** 原始贪睡时刻，也是广播的匹配令牌；过期太久的记录不再补响。 */
     fun activeSnoozeTime(from: Long = System.currentTimeMillis()): Long? =
@@ -65,7 +91,8 @@ data class AlarmItem(
 
     /** 用于列表展示；一次性闹钟触发并关闭后，仍可能有待执行的贪睡。 */
     fun nextScheduledTime(from: Long = System.currentTimeMillis()): Long? {
-        val regular = if (enabled) nextTriggerTime(from) else null
+        val regular = if (enabled) regularAt?.takeIf { it >= from - SNOOZE_RECOVERY_GRACE_MS }
+            ?: nextTriggerTime(from) else null
         return listOfNotNull(regular, activeSnoozeTime(from)).minOrNull()
     }
 

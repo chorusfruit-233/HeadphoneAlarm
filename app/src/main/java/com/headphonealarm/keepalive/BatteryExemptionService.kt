@@ -1,5 +1,6 @@
 package com.headphonealarm.keepalive
 
+import com.headphonealarm.BuildConfig
 import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
@@ -7,7 +8,7 @@ import kotlin.system.exitProcess
 class BatteryExemptionService : IBatteryExemptionService.Stub() {
 
     override fun setExempt(enabled: Boolean): Boolean {
-        val target = if (enabled) "+com.headphonealarm" else "-com.headphonealarm"
+        val target = (if (enabled) "+" else "-") + BuildConfig.APPLICATION_ID
         val process = ProcessBuilder("/system/bin/cmd", "deviceidle", "whitelist", target)
             .redirectErrorStream(true)
             .start()

@@ -4,7 +4,6 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
-import android.util.Log
 import com.headphonealarm.audio.HeadphoneDetector
 import com.headphonealarm.data.AlarmItem
 import com.headphonealarm.data.AlarmRepository
@@ -25,10 +24,10 @@ import kotlinx.coroutines.launch
  */
 class AlarmApp : Application() {
 
+    val headphoneDetector: HeadphoneDetector by lazy { HeadphoneDetector(this) }
     val alarmRepository: AlarmRepository by lazy { AlarmRepository(this) }
     val alarmScheduler: AlarmScheduler by lazy { AlarmScheduler(this) }
     val alarmOperations: AlarmOperations by lazy { AlarmOperations(this, alarmRepository, alarmScheduler) }
-    val headphoneDetector: HeadphoneDetector by lazy { HeadphoneDetector(this) }
     val settingsRepository: SettingsRepository by lazy { SettingsRepository(this) }
     val shizukuKeepAlive: ShizukuKeepAlive by lazy { ShizukuKeepAlive(this, settingsRepository) }
 
@@ -39,59 +38,20 @@ class AlarmApp : Application() {
 
     fun launchSnoozeTransaction(block: suspend () -> Unit): Job = snoozeScope.launch { block() }
 
-    fun recordAlarmFire(item: AlarmItem) {
-        accountingScope.launch {
-            try {
-                alarmOperations.recordFire(item)
-            } catch (error: Exception) {
-                Log.e("AlarmApp", "闹钟已触发但更新下次排程失败 id=${item.id}", error)
-            }
-        }
-    }
-
-    /** Process an incoming fire even while another alarm owns the ring service. The returned
-     * snapshot lets the service play a one-shot alarm after its accounting disables it. */
-    fun prepareQueuedFire(id: Long, isSnooze: Boolean, snoozeAt: Long): Deferred<AlarmItem?> =
-        accountingScope.async {
-            if (isSnooze) {
-                alarmOperations.consumeSnooze(id, snoozeAt)
-            } else {
-                alarmRepository.getById(id)?.takeIf { it.enabled }?.also { item ->
-                    try {
-                        alarmOperations.recordFire(item)
-                    } catch (error: Exception) {
-                        // Do not silence a valid alarm just because its next scheduling failed.
-                        Log.e("AlarmApp", "排队闹钟触发后续排失败 id=$id", error)
-                    }
-                }
-            }
-        }
-
-    /** A second regular fire for an already ringing/queued ID still needs bookkeeping. */
-    fun recordAlarmFireById(id: Long) {
-        accountingScope.launch {
-            try {
-                alarmRepository.getById(id)?.takeIf { it.enabled }?.let { alarmOperations.recordFire(it) }
-            } catch (error: Exception) {
-                Log.e("AlarmApp", "重复触发的闹钟续排失败 id=$id", error)
-            }
-        }
-    }
-
-    /** 同一闹钟已在响铃时也要消费对应的贪睡令牌，避免重启后重复补响。 */
-    fun consumeRedundantSnooze(id: Long, token: Long) {
-        accountingScope.launch {
-            try {
-                alarmOperations.consumeSnooze(id, token)
-            } catch (error: Exception) {
-                Log.e("AlarmApp", "重复贪睡触发记账失败 id=$id", error)
-            }
-        }
+    /** Validate only when a delivery reaches the head of the ring queue. */
+    fun prepareQueuedFire(
+        id: Long,
+        isSnooze: Boolean,
+        snoozeAt: Long,
+        regularGeneration: Long = 0L,
+        receivedAt: Long = System.currentTimeMillis()
+    ): Deferred<AlarmItem?> = accountingScope.async {
+        if (isSnooze) alarmOperations.consumeSnooze(id, snoozeAt, receivedAt)
+        else alarmOperations.consumeRegular(id, regularGeneration)
     }
 
     override fun onCreate() {
         super.onCreate()
-        instance = this
         createNotificationChannels()
     }
 
@@ -136,8 +96,6 @@ class AlarmApp : Application() {
         const val CHANNEL_RING = "alarm_ring"
         const val CHANNEL_SERVICE = "alarm_service"
         const val CHANNEL_KEEP_ALIVE = "alarm_keep_alive"
-
-        private lateinit var instance: AlarmApp
 
         fun from(context: Context): AlarmApp = context.applicationContext as AlarmApp
     }

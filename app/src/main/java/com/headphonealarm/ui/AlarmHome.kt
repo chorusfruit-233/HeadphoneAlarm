@@ -75,6 +75,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.headphonealarm.data.AppearanceSettings
@@ -130,9 +132,10 @@ internal fun AlarmHome(
     }
 
     val listViewModel: AlarmListViewModel = viewModel()
-    val alarms by listViewModel.alarmState.collectAsStateWithLifecycle()
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { listViewModel.rescheduleAll() }
     val count = if (appearance.enableNavigationBadge) {
-        (alarms as? AlarmLoadState.Ready)?.alarms?.count { it.enabled } ?: 0
+        val alarms by listViewModel.alarmState.collectAsStateWithLifecycle()
+        remember(alarms) { (alarms as? AlarmLoadState.Ready)?.alarms?.count { it.enabled } ?: 0 }
     } else 0
 
     val density = LocalDensity.current

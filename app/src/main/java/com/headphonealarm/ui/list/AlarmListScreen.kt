@@ -40,7 +40,6 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -60,7 +59,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -68,6 +69,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.headphonealarm.AlarmApp
 import com.headphonealarm.audio.HeadphoneAlarmPlayer
 import com.headphonealarm.audio.HeadphoneDetector
+import com.headphonealarm.alarmApp
 import com.headphonealarm.data.AlarmItem
 import com.headphonealarm.data.NoHeadphoneAction
 import com.headphonealarm.ui.LocalHomeBottomPadding
@@ -107,9 +109,7 @@ fun AlarmListScreen(
     val alarms = (alarmState as? AlarmLoadState.Ready)?.alarms.orEmpty()
     val message by viewModel.message.collectAsStateWithLifecycle()
     val failedScheduleIds by viewModel.failedScheduleIds.collectAsStateWithLifecycle()
-    val now = rememberTickingNow()
-    val headphone = rememberHeadphoneConnected()
-    val deviceSummary = rememberAudioOutputSummary()
+    val schedule = rememberAlarmListSchedule(alarms, isCurrentPage)
     val isXiaomi = remember { AlarmPermissions.isXiaomi() }
     var refreshKey by remember { mutableIntStateOf(0) }
 
@@ -136,22 +136,14 @@ fun AlarmListScreen(
         }
     }
 
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, isCurrentPage) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME && isCurrentPage) {
-                refreshKey++
-                viewModel.rescheduleAll()
-            }
+    if (isCurrentPage) {
+        LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refreshKey++ }
+        LifecycleStartEffect(viewModel) {
+            onStopOrDispose { viewModel.stopPreview() }
         }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val loaded = alarmState is AlarmLoadState.Ready
-    val scheduledAlarms = alarms.filter { it.nextScheduledTime(now) != null }
-    val nextTrigger = scheduledAlarms.mapNotNull { it.nextScheduledTime(now) }.minOrNull()
-
     val bottomBarPadding = LocalHomeBottomPadding.current
     Scaffold(
         containerColor = Color.Transparent,
@@ -180,11 +172,11 @@ fun AlarmListScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            item { Header(headphone, deviceSummary) }
+            item { Header(isCurrentPage) }
 
             when (val current = alarmState) {
                 is AlarmLoadState.Ready -> item {
-                    NextAlarmCard(nextTrigger, now, scheduledAlarms.size)
+                    NextAlarmCard(schedule.earliest, schedule.now, schedule.nextById.size)
                 }
                 AlarmLoadState.Loading -> item {
                     GlassCard { Text("正在读取闹钟…") }
@@ -265,7 +257,8 @@ fun AlarmListScreen(
             items(items = alarms, key = { it.id }) { alarm ->
                 AlarmCard(
                     alarm = alarm,
-                    now = now,
+                    now = schedule.now,
+                    nextTrigger = schedule.nextById[alarm.id],
                     onToggle = { enabled -> viewModel.setEnabled(alarm, enabled) },
                     onClick = { onEditAlarm(alarm.id) },
                     onPreview = { viewModel.preview(alarm) },
@@ -294,7 +287,15 @@ fun AlarmListScreen(
 }
 
 @Composable
-private fun Header(headphoneConnected: Boolean, deviceSummary: String) {
+private fun Header(isCurrentPage: Boolean) {
+    val detector = LocalContext.current.alarmApp.headphoneDetector
+    var outputs by remember(detector) { mutableStateOf<HeadphoneDetector.OutputStatus?>(null) }
+    if (isCurrentPage) {
+        LifecycleStartEffect(detector) {
+            val listener = detector.observeOutputs { outputs = it }
+            onStopOrDispose { listener.release() }
+        }
+    }
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
             text = "闹钟",
@@ -308,8 +309,12 @@ private fun Header(headphoneConnected: Boolean, deviceSummary: String) {
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             StatusPill(
-                text = if (headphoneConnected) "耳机已连接" else "未检测到耳机",
-                active = headphoneConnected,
+                text = when (outputs?.connected) {
+                    true -> "耳机已连接"
+                    false -> "未检测到耳机"
+                    null -> "正在检测耳机…"
+                },
+                active = outputs?.connected == true,
                 icon = Icons.Outlined.Headphones
             )
             Text(
@@ -321,7 +326,7 @@ private fun Header(headphoneConnected: Boolean, deviceSummary: String) {
         Spacer(Modifier.height(6.dp))
         // 诊断：实时列出系统当前所有音频输出设备，便于排查“耳机识别不到”
         Text(
-            text = "当前输出设备：$deviceSummary",
+            text = "当前输出设备：${outputs?.summary ?: "检测中…"}",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -378,6 +383,7 @@ private fun NextAlarmCard(nextTrigger: Long?, now: Long, alarmCount: Int) {
 private fun AlarmCard(
     alarm: AlarmItem,
     now: Long,
+    nextTrigger: Long?,
     onToggle: (Boolean) -> Unit,
     onClick: () -> Unit,
     onPreview: () -> Unit,
@@ -387,7 +393,6 @@ private fun AlarmCard(
 ) {
     val mayUseSpeaker = !alarm.headphoneOnly || alarm.noHeadphoneAction == NoHeadphoneAction.SPEAKER
     val snoozeUntil = alarm.activeSnoozeTime(now)
-    val nextTrigger = alarm.nextScheduledTime(now)
     GlassCard(onClick = onClick, modifier = Modifier.alpha(if (nextTrigger != null) 1f else 0.55f)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
@@ -697,59 +702,20 @@ private fun XiaomiNotice(onOpenSettings: () -> Unit) {
     }
 }
 
-/** 每秒推进一次的当前时间，用于倒计时展示 */
 @Composable
-private fun rememberTickingNow(): Long {
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            now = System.currentTimeMillis()
-            delay(1000)
+private fun rememberAlarmListSchedule(alarms: List<AlarmItem>, isCurrentPage: Boolean): AlarmListSchedule {
+    var schedule by remember(alarms) { mutableStateOf(AlarmListSchedule(alarms, System.currentTimeMillis())) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(alarms, isCurrentPage, lifecycle) {
+        if (!isCurrentPage || alarms.isEmpty()) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                schedule = AlarmListSchedule(alarms, System.currentTimeMillis())
+                delay(schedule.refreshAfterMillis ?: break)
+            }
         }
     }
-    return now
-}
-
-/** 实时耳机连接状态 */
-@Composable
-private fun rememberHeadphoneConnected(): Boolean {
-    val context = LocalContext.current
-    val detector = remember { HeadphoneDetector(context) }
-    var connected by remember { mutableStateOf(detector.isConnected()) }
-    DisposableEffect(detector) {
-        val registration = detector.register(object : HeadphoneDetector.Callback {
-            override fun onHeadphoneConnected() {
-                connected = true
-            }
-
-            override fun onHeadphoneDisconnected() {
-                connected = detector.isConnected()
-            }
-        })
-        onDispose { registration.release() }
-    }
-    return connected
-}
-
-/** 实时音频输出设备诊断文本，便于排查“耳机识别不到” */
-@Composable
-private fun rememberAudioOutputSummary(): String {
-    val context = LocalContext.current
-    val detector = remember { HeadphoneDetector(context) }
-    var summary by remember { mutableStateOf(detector.describeOutputs()) }
-    DisposableEffect(detector) {
-        val registration = detector.register(object : HeadphoneDetector.Callback {
-            override fun onHeadphoneConnected() {
-                summary = detector.describeOutputs()
-            }
-
-            override fun onHeadphoneDisconnected() {
-                summary = detector.describeOutputs()
-            }
-        })
-        onDispose { registration.release() }
-    }
-    return summary
+    return schedule
 }
 
 /** 试听时长，与铃声编辑页保持一致 */
@@ -872,7 +838,7 @@ class AlarmListViewModel(application: Application) : AndroidViewModel(applicatio
                 when (state) {
                     is HeadphoneAlarmPlayer.State.Failed -> {
                         _message.value = "试听失败：${state.reason}"
-                        previewingId = -1L
+                        stopPreview()
                     }
 
                     is HeadphoneAlarmPlayer.State.WaitingHeadphone ->

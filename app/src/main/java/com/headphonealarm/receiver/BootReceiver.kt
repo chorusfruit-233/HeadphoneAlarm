@@ -1,8 +1,10 @@
 package com.headphonealarm.receiver
 
 import android.content.BroadcastReceiver
+import android.app.AlarmManager
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.util.Log
 import com.headphonealarm.AlarmApp
 import kotlinx.coroutines.CoroutineScope
@@ -22,7 +24,9 @@ class BootReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                app.alarmOperations.rescheduleAll()
+                app.alarmOperations.rescheduleAll(
+                    wallClockChanged = intent.action == Intent.ACTION_TIME_CHANGED || intent.action == Intent.ACTION_TIMEZONE_CHANGED
+                )
             } catch (error: Exception) {
                 // A damaged DataStore must not crash the process on boot or overwrite its
                 // contents. The list screen will surface the read error for manual retry.
@@ -42,6 +46,8 @@ class BootReceiver : BroadcastReceiver() {
             Intent.ACTION_TIMEZONE_CHANGED,
             "android.intent.action.QUICKBOOT_POWERON",
             "com.htc.intent.action.QUICKBOOT_POWERON"
-        )
+        ) + if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            setOf(AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED)
+        } else emptySet()
     }
 }

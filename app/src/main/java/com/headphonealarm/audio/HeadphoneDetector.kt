@@ -4,7 +4,6 @@ import android.content.Context
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 
@@ -21,94 +20,93 @@ class HeadphoneDetector(context: Context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    /** 当前可用的耳机类型集合（按系统版本动态构建） */
-    val headphoneTypes: Set<Int> = buildSet {
-        add(AudioDeviceInfo.TYPE_WIRED_HEADSET)
-        add(AudioDeviceInfo.TYPE_WIRED_HEADPHONES)
-        add(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)
-        add(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
-        add(AudioDeviceInfo.TYPE_USB_HEADSET)
-        // TYPE_USB_DEVICE 也可能是 USB 音箱或 DAC，无法仅凭该类型确认是耳机。
-        // 为避免将外放设备误当耳机，未知 USB 输出必须保持静音。
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            add(AudioDeviceInfo.TYPE_HEARING_AID)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            add(AudioDeviceInfo.TYPE_BLE_HEADSET)
+    @Suppress("InlinedApi")
+    private val priority = intArrayOf(
+        AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+        AudioDeviceInfo.TYPE_USB_HEADSET,
+        AudioDeviceInfo.TYPE_HEARING_AID,
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+        AudioDeviceInfo.TYPE_BLE_HEADSET
+    )
+
+    // A generic USB device may be a speaker or DAC. Only an explicit USB headset is accepted.
+    private fun isHeadphone(device: AudioDeviceInfo): Boolean = device.isSink && device.type in priority
+
+    private fun outputs(): Array<AudioDeviceInfo> = runCatching {
+        audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+    }.getOrElse { emptyArray() }
+
+    /** 拔出后播放器可能仍报告旧设备。每次核对实际路由都重新读取输出列表。 */
+    internal fun isHeadphoneRoute(routed: List<AudioDeviceInfo>): Boolean {
+        if (routed.isEmpty()) return false
+        val available = outputs()
+        return allRoutesConnected(routed) { route ->
+            isHeadphone(route) && available.any { it.id == route.id && isHeadphone(it) }
         }
     }
 
-    fun isHeadphone(device: AudioDeviceInfo?): Boolean =
-        device != null && device.isSink && device.type in headphoneTypes
-
-    /** 拔出后路由查询可能短暂返回旧设备；只认可当前仍在输出列表中的耳机。 */
-    fun isConnectedHeadphone(device: AudioDeviceInfo?): Boolean {
-        if (!isHeadphone(device)) return false
-        val id = device?.id ?: return false
-        return runCatching {
-            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-                .any { it.id == id && isHeadphone(it) }
-        }.getOrDefault(false)
-    }
-
-    /**
-     * 查找一个最适合作为闹钟输出的耳机设备。
-     * 优先有线（路由最稳定），其次蓝牙，最后其它类型。
-     */
-    @Suppress("InlinedApi") // 新类型常量在编译期内联，低版本运行时 getDevices 不会返回它们
+    /** 先选有线耳机，再选已识别的蓝牙输出。 */
     fun findHeadphone(): AudioDeviceInfo? {
-        val outputs = runCatching {
-            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-                .filter { it.isSink }
-                .toList()
-        }.getOrDefault(emptyList())
-
-        val priority = listOf(
-            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-            AudioDeviceInfo.TYPE_WIRED_HEADSET,
-            AudioDeviceInfo.TYPE_USB_HEADSET,
-            AudioDeviceInfo.TYPE_HEARING_AID,
-            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-            AudioDeviceInfo.TYPE_BLE_HEADSET
-        )
+        val available = outputs()
         for (type in priority) {
-            outputs.firstOrNull { it.type == type }?.let { return it }
+            available.firstOrNull { it.isSink && it.type == type }?.let { return it }
         }
-        return outputs.firstOrNull { it.type in headphoneTypes }
+        return null
     }
 
-    fun isConnected(): Boolean = findHeadphone() != null
+    data class OutputStatus(val connected: Boolean, val summary: String)
 
-    /** 诊断用：列出当前所有输出设备的可读名称与类型，便于排查「耳机识别不到」 */
-    fun describeOutputs(): String {
-        val outputs = runCatching {
-            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
-        }.getOrDefault(emptyList())
-        if (outputs.isEmpty()) return "无可用输出设备"
-        return outputs.joinToString("、") { "${it.productName}(type=${it.type})" }
+    fun outputStatus(): OutputStatus {
+        val available = outputs()
+        val summary = if (available.isEmpty()) "无可用输出设备" else {
+            available.joinToString("、") { "${it.productName}(type=${it.type})" }
+        }
+        return OutputStatus(available.any(::isHeadphone), summary)
     }
 
-    /**
-     * 注册耳机插拔监听。返回的 [Registration] 必须在停止时调用 [Registration.release]，
-     * 否则会持有 Context 造成泄漏。
-     */
-    fun register(callback: Callback): Registration {
+    /** 首页状态与设备诊断共用同一快照，也刷新扬声器、USB 音箱等输出的变化。 */
+    fun observeOutputs(onChanged: (OutputStatus) -> Unit): Registration {
+        var previous: OutputStatus? = null
+        fun refresh() {
+            val current = outputStatus()
+            if (current != previous) {
+                previous = current
+                onChanged(current)
+            }
+        }
+        val registration = observeDeviceChanges { devices, _ ->
+            if (devices.any { it.isSink }) refresh()
+        }
+        refresh()
+        return registration
+    }
+
+    fun register(callback: Callback): Registration = observeDeviceChanges { devices, added ->
+        if (devices.any(::isHeadphone)) {
+            if (added) callback.onHeadphoneConnected() else callback.onHeadphoneDisconnected()
+        }
+    }
+
+    private fun observeDeviceChanges(onChange: (Array<out AudioDeviceInfo>, Boolean) -> Unit): Registration {
+        var active = true
         val deviceCallback = object : AudioDeviceCallback() {
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
-                if (addedDevices.any { it.isSink && it.type in headphoneTypes }) {
-                    callback.onHeadphoneConnected()
-                }
+                if (active) onChange(addedDevices, true)
             }
 
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
-                if (removedDevices.any { it.isSink && it.type in headphoneTypes }) {
-                    callback.onHeadphoneDisconnected()
-                }
+                if (active) onChange(removedDevices, false)
             }
         }
         audioManager.registerAudioDeviceCallback(deviceCallback, mainHandler)
-        return Registration { audioManager.unregisterAudioDeviceCallback(deviceCallback) }
+        return Registration {
+            if (active) {
+                active = false
+                audioManager.unregisterAudioDeviceCallback(deviceCallback)
+            }
+        }
     }
 
     interface Callback {
@@ -120,3 +118,7 @@ class HeadphoneDetector(context: Context) {
         fun release()
     }
 }
+
+/** An empty route is unknown. A mirrored output is private only when every destination qualifies. */
+internal inline fun <T> allRoutesConnected(routed: List<T>, connectedHeadphone: (T) -> Boolean): Boolean =
+    routed.isNotEmpty() && routed.all(connectedHeadphone)

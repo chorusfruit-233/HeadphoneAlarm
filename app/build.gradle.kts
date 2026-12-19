@@ -15,22 +15,28 @@ android {
         applicationId = "com.headphonealarm"
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
-        versionName = "1.2.0"
+        versionCode = 9
+        versionName = "1.3.0"
         vectorDrawables { useSupportLibrary = true }
     }
 
-    // 关闭代码压缩，避免 kotlinx.serialization 反射在混淆后失效
     buildTypes {
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
             // 使用调试签名，保证产出的 APK 可直接安装体验
             signingConfig = signingConfigs.getByName("debug")
+        }
+        // Isolated install for devices that already have a release signed by another key.
+        create("preview") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".preview"
+            versionNameSuffix = "-preview"
+            matchingFallbacks += "release"
         }
     }
 
@@ -40,6 +46,7 @@ android {
     }
 
     buildFeatures {
+        buildConfig = true
         aidl = true
         compose = true
     }

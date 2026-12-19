@@ -12,9 +12,11 @@ import android.media.AudioRouting
 import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.net.Uri
+import androidx.core.net.toUri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -24,6 +26,7 @@ import androidx.core.content.ContextCompat
 import com.headphonealarm.data.AlarmItem
 import com.headphonealarm.data.NoHeadphoneAction
 import com.headphonealarm.util.RingtoneImporter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,6 +35,11 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.math.pow
 
 /**
@@ -39,9 +47,9 @@ import kotlin.math.pow
  *
  * 四层保障（`setPreferredDevice` 只是「偏好」，系统策略尤其蓝牙有最终决定权，所以必须层层兜底）：
  * 1. 耳机模式在播放前必须存在耳机设备（没有耳机就不产生音频流）；
- * 2. 声明 [MediaPlayer.setPreferredDevice]，并在 prepare 前后、start 前及每次路由变化后重复声明；
+ * 2. 在 prepare 前后和 start 前声明 [MediaPlayer.setPreferredDevice]，路由丢失时重新指定；
  * 3. 播放开始时静音，只有巡检确认实际输出是耳机后才开始出声并渐强；
- * 4. 播放中每 600ms 巡检 [MediaPlayer.getRoutedDevice]，配合插拔回调与
+ * 4. 播放中每 600ms 巡检实际输出，Android 16 起核对所有并行路由，配合插拔回调与
  *    `ACTION_AUDIO_BECOMING_NOISY`，一旦发现输出落到非耳机设备立刻静音并等待恢复。
  */
 class HeadphoneAlarmPlayer(private val context: Context) {
@@ -68,6 +76,7 @@ class HeadphoneAlarmPlayer(private val context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    private var preparing: Job? = null
     private var mediaPlayer: MediaPlayer? = null
     private var vibrator: Vibrator? = null
     private var deviceRegistration: HeadphoneDetector.Registration? = null
@@ -196,31 +205,40 @@ class HeadphoneAlarmPlayer(private val context: Context) {
         // 2. 部分机型为保证响铃可靠性把闹钟流锁在扬声器，插着有线耳机也会外放；
         //    而媒体流在插入有线 / USB / 蓝牙耳机后路由到耳机是所有 ROM 的标准行为。
         // 外放模式保持 USAGE_ALARM：扬声器上闹钟流响度最大且不受媒体音量影响。
-        val useMediaStream = enforceHeadphone
-        val usage = if (useMediaStream) AudioAttributes.USAGE_MEDIA else AudioAttributes.USAGE_ALARM
+        val usage = if (enforceHeadphone) AudioAttributes.USAGE_MEDIA else AudioAttributes.USAGE_ALARM
         val attributes = AudioAttributes.Builder()
             .setUsage(usage)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
             .build()
-        val primaryUri = resolveUri(alarm)
-        val player = runCatching { createPlayer(device, attributes, primaryUri) }
-            .recoverCatching { first ->
-                // 自定义铃声文件可能因备份恢复/换机/被系统清理而丢失：回退系统默认铃声，
-                // 确保闹钟「一定能响」而不是静默失败（丢失文件时 setDataSource/prepare 会抛异常）。
-                val fallback = defaultAlarmUri()
-                if (fallback.toString() != primaryUri.toString()) {
-                    Log.w(TAG, "铃声播放失败(${first.message})，回退系统默认铃声")
-                    createPlayer(device, attributes, fallback)
-                } else {
-                    throw first
-                }
-            }
-            .getOrElse { error ->
+        preparing?.cancel()
+        preparing = scope.launch {
+            val player = try {
+                prepareTone(alarm, device, attributes)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (alarm.vibrate) startVibration(alarm)
                 emit(State.Failed(error.message ?: "音频文件无法播放"))
-                return
+                return@launch
             }
+            startPrepared(player, alarm, device, attributes)
+        }
+    }
 
+    private fun startPrepared(
+        player: MediaPlayer,
+        alarm: AlarmItem,
+        device: AudioDeviceInfo?,
+        attributes: AudioAttributes
+    ) {
         mediaPlayer = player
+        player.setOnErrorListener { failed, what, extra ->
+            if (mediaPlayer === failed) {
+                Log.w(TAG, "播放器异步错误 what=$what extra=$extra")
+                pauseForSafety("播放器发生错误，已停止音频播放", retryOnConnect = false)
+            }
+            true
+        }
         preferredDevice = device
         // start 之前最后一次声明偏好：音频通道是在 start 时真正创建的
         applyPreferredDevice(player, device)
@@ -249,13 +267,13 @@ class HeadphoneAlarmPlayer(private val context: Context) {
         // 走媒体流时只有确认实际路由是耳机，才抬升系统媒体音量。
         if (alarm.vibrate) startVibration(alarm)
 
-        if (enforceHeadphone) {
-            emit(State.WaitingHeadphone("正在确认耳机输出，确认前保持静音"))
+        if (headphoneMode) {
             attachRoutingGuard(player)
             registerNoisyReceiver()
             watchForDisconnect()
             // 由路由巡检确认后才开始出声
             startRouteMonitor(player, alarm)
+            emit(State.WaitingHeadphone("正在确认耳机输出，确认前保持静音"))
         } else {
             startVolumeRamp(player, alarm)
             if (mediaPlayer === player) {
@@ -280,33 +298,67 @@ class HeadphoneAlarmPlayer(private val context: Context) {
             val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
             mediaVolumeOverride.observe(current, route)
             if (current >= max) return
+            if (connectedRouteId() != route) {
+                mediaVolumeOverride.clear()
+                return
+            }
             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, max, 0)
-            // Android may silently clamp a safe-media-volume write. Track only its actual
-            // effect; never restore a failed write or a volume set on a different route.
+            val after = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
             if (connectedRouteId() == route) {
-                val after = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
                 mediaVolumeOverride.recordIncrease(current, after, route)
+            } else {
+                mediaVolumeOverride.clear()
             }
         }.onFailure { Log.w(TAG, "抬升媒体音量被系统拒绝", it) }
     }
 
     private fun restoreMediaVolume() {
-        val route = connectedRouteId()
-        val current = runCatching { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrNull()
-        val original = mediaVolumeOverride.takeRestoration(current, route) ?: return
         runCatching {
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, original, 0)
+            mediaVolumeOverride.restoreIfOwned(
+                currentRoute = ::connectedRouteId,
+                readVolume = { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) },
+                restore = { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, it, 0) }
+            )
         }.onFailure { Log.w(TAG, "恢复媒体音量失败", it) }
     }
 
+    /** 调整系统流音量只能归属到一个确定的耳机。 */
     private fun connectedRouteId(): Int? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
-        return runCatching {
-        mediaPlayer?.routedDevice?.takeIf(detector::isConnectedHeadphone)?.id
-        }.getOrNull()
+        val routes = mediaPlayer?.let(::routedDevices) ?: return null
+        return routes.singleOrNull()?.takeIf { detector.isHeadphoneRoute(routes) }?.id
     }
 
-    private fun createPlayer(
+    private fun routedDevices(player: MediaPlayer): List<AudioDeviceInfo> = runCatching {
+        when {
+            Build.VERSION.SDK_INT >= 36 -> player.routedDevices
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> listOfNotNull(player.routedDevice)
+            else -> emptyList()
+        }
+    }.getOrElse { emptyList() }
+
+    /** A system default may itself be silent or unavailable, especially on restore. */
+    private suspend fun prepareTone(
+        alarm: AlarmItem,
+        device: AudioDeviceInfo?,
+        attributes: AudioAttributes
+    ): MediaPlayer {
+        val builtIn = BuiltInTones.uriFor(context, BuiltInTones.ALL.first()).toUri()
+        val candidates = listOf(resolveUri(alarm), defaultAlarmUri(), builtIn).distinct()
+        var failure: Exception? = null
+        for (uri in candidates) {
+            try {
+                return createPlayer(device, attributes, uri)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                failure = error
+                Log.w(TAG, "无法准备铃声", error)
+            }
+        }
+        throw checkNotNull(failure)
+    }
+
+    private suspend fun createPlayer(
         device: AudioDeviceInfo?,
         attributes: AudioAttributes,
         uri: Uri
@@ -317,9 +369,18 @@ class HeadphoneAlarmPlayer(private val context: Context) {
             player.isLooping = true
             applyPreferredDevice(player, device)
             player.setDataSource(context, uri)
-            player.prepare()
-            // setDataSource / prepare 会重建底层音频通道，偏好必须重新声明一次
-            applyPreferredDevice(player, device)
+            // A stalled decoder must not block the next fallback tone.
+            withTimeoutOrNull(PREPARE_TIMEOUT_MS) {
+                suspendCancellableCoroutine<Unit> { ready ->
+                    player.setOnPreparedListener { if (ready.isActive) ready.resume(Unit) }
+                    player.setOnErrorListener { _, what, extra ->
+                        if (ready.isActive) ready.resumeWithException(IOException("音频解码失败 ($what, $extra)"))
+                        true
+                    }
+                    player.prepareAsync()
+                }
+            } ?: throw IOException("音频准备超时")
+            player.setOnPreparedListener(null)
             return player
         } catch (t: Throwable) {
             // 失败时释放半初始化的 MediaPlayer，避免回退重试时泄漏原生资源
@@ -341,7 +402,7 @@ class HeadphoneAlarmPlayer(private val context: Context) {
 
     private fun resolveUri(alarm: AlarmItem): Uri =
         alarm.ringtoneUri?.takeIf { it.isNotBlank() }?.let {
-            RingtoneImporter.resolveOwnedUri(context, it) ?: Uri.parse(it)
+            RingtoneImporter.resolveOwnedUri(context, it) ?: it.toUri()
         } ?: defaultAlarmUri()
 
     /** 系统默认闹钟铃声，多级回退保证非空 */
@@ -367,12 +428,18 @@ class HeadphoneAlarmPlayer(private val context: Context) {
         val fromGain = percentToGain(alarm.rampStartPercent / 100f).coerceAtMost(targetGain)
 
         if (rampSeconds == 0 || fromGain >= targetGain) {
-            if (!safeToOutput(player)) return
+            if (!safeToOutput(player)) {
+                muteUnsafeRoute(player)
+                return
+            }
             if (setPlaybackVolume(player, targetGain)) emitVolume(1f)
             return
         }
 
-        if (!safeToOutput(player)) return
+        if (!safeToOutput(player)) {
+            muteUnsafeRoute(player)
+            return
+        }
         if (!setPlaybackVolume(player, fromGain)) return
         emitVolume(0f)
 
@@ -390,8 +457,6 @@ class HeadphoneAlarmPlayer(private val context: Context) {
                 if (!setPlaybackVolume(player, volume)) return@launch
                 emitVolume(progress)
             }
-            if (!safeToOutput(player)) return@launch
-            if (setPlaybackVolume(player, targetGain)) emitVolume(1f)
         }
     }
 
@@ -431,8 +496,7 @@ class HeadphoneAlarmPlayer(private val context: Context) {
 
     private fun safeToOutput(player: MediaPlayer): Boolean =
         mediaPlayer === player && (!headphoneMode || (headphoneRouteConfirmed &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-            detector.isConnectedHeadphone(runCatching { player.routedDevice }.getOrNull())))
+            detector.isHeadphoneRoute(routedDevices(player))))
 
     /**
      * 持续校验实际输出设备。
@@ -449,46 +513,26 @@ class HeadphoneAlarmPlayer(private val context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
         routeMonitorJob?.cancel()
         routeMonitorJob = scope.launch {
-            val startedAt = System.currentTimeMillis()
-            var offHeadphoneStreak = 0
-            while (isActive) {
+            val startedAt = SystemClock.elapsedRealtime()
+            while (isActive && mediaPlayer === player) {
                 delay(ROUTE_CHECK_INTERVAL_MS)
-                val routed = runCatching { player.routedDevice }.getOrNull()
-                when {
-                    detector.isConnectedHeadphone(routed) -> {
-                        offHeadphoneStreak = 0
-                        confirmHeadphoneRoute(player, alarm)
-                        // 重路由后偏好会丢失，周期性重新声明
-                        applyPreferredDevice(player, preferredDevice)
-                    }
+                val routed = routedDevices(player)
+                if (detector.isHeadphoneRoute(routed)) {
+                    confirmHeadphoneRoute(player, alarm, routed.first())
+                    continue
+                }
 
-                    routed == null -> {
-                        if (!muteUnsafeRoute(player)) return@launch
-                        if (detector.findHeadphone() == null) {
-                            pauseForSafety("耳机已断开，无法确认输出，已自动静音")
-                            return@launch
-                        }
-                        if (System.currentTimeMillis() - startedAt > ROUTE_GRACE_MS) {
-                            emit(State.WaitingHeadphone("无法确认耳机输出，保持静音并等待路由恢复"))
-                        }
-                    }
-
-                    else -> {
-                        // 即使蓝牙短暂抖动，也只能宽限状态提示，不能宽限出声。
-                        if (!muteUnsafeRoute(player)) return@launch
-                        offHeadphoneStreak++
-                        if (detector.findHeadphone() == null) {
-                            pauseForSafety("耳机已断开，已自动静音")
-                            return@launch
-                        } else if (offHeadphoneStreak >= OFF_HEADPHONE_STREAK_LIMIT &&
-                            System.currentTimeMillis() - startedAt > ROUTE_GRACE_MS
-                        ) {
-                            emit(State.WaitingHeadphone("音频走扬声器，保持静音并等待路由恢复"))
-                            applyPreferredDevice(player, preferredDevice)
-                        } else {
-                            applyPreferredDevice(player, preferredDevice)
-                        }
-                    }
+                if (!muteUnsafeRoute(player)) return@launch
+                val replacement = detector.findHeadphone()
+                if (replacement == null) {
+                    pauseForSafety("耳机已断开，已自动静音")
+                    return@launch
+                }
+                // Retry only while the route is unsafe. A stable verified route needs no new preference.
+                preferredDevice = replacement
+                applyPreferredDevice(player, replacement)
+                if (SystemClock.elapsedRealtime() - startedAt > ROUTE_GRACE_MS) {
+                    emit(State.WaitingHeadphone("无法确认仅耳机输出，保持静音并等待路由恢复"))
                 }
             }
         }
@@ -496,14 +540,13 @@ class HeadphoneAlarmPlayer(private val context: Context) {
 
     private fun attachRoutingGuard(player: MediaPlayer) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
-        val listener = AudioRouting.OnRoutingChangedListener { router ->
+        val listener = AudioRouting.OnRoutingChangedListener {
             if (mediaPlayer !== player) return@OnRoutingChangedListener
-            val routed = runCatching { router.routedDevice }.getOrNull()
-            if (!detector.isConnectedHeadphone(routed)) {
-                if (!muteUnsafeRoute(player)) return@OnRoutingChangedListener
+            val routed = routedDevices(player)
+            if (detector.isHeadphoneRoute(routed)) {
+                alarm?.let { confirmHeadphoneRoute(player, it, routed.first()) }
             } else {
-                alarm?.let { confirmHeadphoneRoute(player, it) }
-                applyPreferredDevice(player, preferredDevice)
+                muteUnsafeRoute(player)
             }
         }
         runCatching { player.addOnRoutingChangedListener(listener, mainHandler) }
@@ -513,6 +556,8 @@ class HeadphoneAlarmPlayer(private val context: Context) {
     /** 静音失败时立即销毁音频通道，而非让之前的增益在扬声器上继续播放。 */
     private fun muteUnsafeRoute(player: MediaPlayer): Boolean {
         if (mediaPlayer !== player) return false
+        // Unconfirmed players start at zero; a previous loss already cancelled their ramp.
+        if (!headphoneRouteConfirmed) return true
         headphoneRouteConfirmed = false
         rampJob?.cancel()
         runCatching { player.setVolume(0f, 0f) }
@@ -528,15 +573,13 @@ class HeadphoneAlarmPlayer(private val context: Context) {
         return true
     }
 
-    private fun confirmHeadphoneRoute(player: MediaPlayer, alarm: AlarmItem) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P ||
-            headphoneRouteConfirmed || mediaPlayer !== player ||
-            !detector.isConnectedHeadphone(runCatching { player.routedDevice }.getOrNull())) return
+    private fun confirmHeadphoneRoute(player: MediaPlayer, alarm: AlarmItem, routed: AudioDeviceInfo) {
+        if (headphoneRouteConfirmed || mediaPlayer !== player) return
         headphoneRouteConfirmed = true
         raiseMediaVolumeToMax()
         startVolumeRamp(player, alarm)
-        if (mediaPlayer !== player) return
-        emit(State.Playing(viaHeadphone = true, deviceName = preferredDevice?.productName?.toString()))
+        if (mediaPlayer !== player || !headphoneRouteConfirmed) return
+        emit(State.Playing(viaHeadphone = true, deviceName = routed.productName.toString()))
     }
 
     private fun registerNoisyReceiver() {
@@ -592,7 +635,9 @@ class HeadphoneAlarmPlayer(private val context: Context) {
             override fun onHeadphoneConnected() {
                 val current = alarm ?: return
                 val device = detector.findHeadphone() ?: return
-                if (state is State.Playing) return
+                if (mediaPlayer != null) return
+                deviceRegistration?.release()
+                deviceRegistration = null
                 play(current, device, enforceHeadphone = true)
             }
         })
@@ -668,6 +713,8 @@ class HeadphoneAlarmPlayer(private val context: Context) {
     }
 
     private fun stopInternal(notify: Boolean) {
+        preparing?.cancel()
+        preparing = null
         // 直接清理，不在静音失败后重新注册耳机监听。
         runCatching { mediaPlayer?.setVolume(0f, 0f) }
         restoreMediaVolume()
@@ -692,6 +739,7 @@ class HeadphoneAlarmPlayer(private val context: Context) {
     }
 
     private fun emit(newState: State) {
+        if (newState == state) return
         state = newState
         listener?.invoke(newState)
     }
@@ -707,6 +755,7 @@ class HeadphoneAlarmPlayer(private val context: Context) {
         /** 感知音量曲线的总 dB 跨度：100% → 0dB，1% → -40dB */
         const val VOLUME_RANGE_DB = 40f
 
+        const val PREPARE_TIMEOUT_MS = 8_000L
         const val MAX_RAMP_SECONDS = 120
         const val STEPS_PER_SECOND = 20
         const val STEP_INTERVAL_MS = 50L
@@ -716,9 +765,6 @@ class HeadphoneAlarmPlayer(private val context: Context) {
 
         /** 蓝牙链路建立需要时间，这段时间内允许路由尚未确认 */
         const val ROUTE_GRACE_MS = 4_000L
-
-        /** 连续多少次巡检都落在非耳机才判定为“确实外放”，用于避开蓝牙唤醒抖动 */
-        const val OFF_HEADPHONE_STREAK_LIMIT = 4
 
         val VIBRATION_PATTERN = longArrayOf(0L, 700L, 500L, 700L, 900L)
     }

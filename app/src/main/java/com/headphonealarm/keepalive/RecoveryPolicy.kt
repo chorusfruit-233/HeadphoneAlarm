@@ -4,6 +4,8 @@ package com.headphonealarm.keepalive
 internal const val UID_RANGE_PER_USER = 100_000
 
 internal object RecoveryPolicy {
+    enum class ProcessExit { UNCONFIRMED, USER_STOP, OTHER }
+
     fun packageCanRestart(dump: String, uid: Int): Boolean {
         val appId = uid % UID_RANGE_PER_USER
         val user = uid / UID_RANGE_PER_USER
@@ -16,12 +18,25 @@ internal object RecoveryPolicy {
             ("enabled=0" in flags || "enabled=1" in flags)
     }
 
-    fun userStoppedProcess(dump: String, uid: Int, pid: Int): Boolean {
-        val reasonLine = dump.lineSequence().zipWithNext().firstOrNull { (line, _) ->
-            " pid=$pid " in line && " packageUid=$uid " in line
-        }?.second ?: return false
-        // Android's foreground-service stop and force-stop use USER_REQUESTED.
-        // Removing the recent-tasks card is reported separately as REMOVE_TASK.
-        return " reason=10 " in reasonLine && " subreason=22 " !in reasonLine
+    fun processExit(dump: String, uid: Int, pid: Int): ProcessExit {
+        // Android 11/12 print one field per line; newer systems group fields on a few lines.
+        // Read only fields from one record, regardless of wrapping.
+        val record = recordHeader.splitToSequence(dump).firstOrNull {
+            pidField.field(it) == pid && uidField.field(it) == uid
+        } ?: return ProcessExit.UNCONFIRMED
+        return when (reasonField.field(record)) {
+            null, 0 -> ProcessExit.UNCONFIRMED
+            11 -> ProcessExit.USER_STOP // Android user/profile stopped.
+            10 -> if (subreasonField.field(record) == 22) ProcessExit.OTHER else ProcessExit.USER_STOP
+            else -> ProcessExit.OTHER
+        }
     }
+
+    private fun Regex.field(record: String) = find(record)?.groupValues?.get(1)?.toIntOrNull()
+
+    private val recordHeader = Regex("""(?m)^[ \t]*ApplicationExitInfo[ \t]+#?\d+:""")
+    private val pidField = Regex("""(?:^|\s)pid=(\d+)\b""")
+    private val uidField = Regex("""(?:^|\s)packageUid=(\d+)\b""")
+    private val reasonField = Regex("""(?:^|\s)reason=(\d+)\b""")
+    private val subreasonField = Regex("""(?:^|\s)subreason=(\d+)\b""")
 }

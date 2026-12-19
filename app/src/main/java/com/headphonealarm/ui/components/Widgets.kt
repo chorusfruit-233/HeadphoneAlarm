@@ -94,9 +94,9 @@ fun SectionTitle(text: String, modifier: Modifier = Modifier) {
 fun SettingRow(
     icon: ImageVector,
     title: String,
+    modifier: Modifier = Modifier,
     subtitle: String? = null,
-    trailing: @Composable (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    trailing: @Composable (() -> Unit)? = null
 ) {
     Row(
         modifier = modifier
@@ -229,8 +229,8 @@ fun SegmentedOptions(
 fun StatusPill(
     text: String,
     active: Boolean,
-    icon: ImageVector? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null
 ) {
     val tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
     Row(

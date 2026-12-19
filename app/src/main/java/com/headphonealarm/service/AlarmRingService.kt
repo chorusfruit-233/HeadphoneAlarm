@@ -6,20 +6,22 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.text.format.DateFormat
 import android.util.Log
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.net.toUri
 import com.headphonealarm.AlarmApp
 import com.headphonealarm.R
 import com.headphonealarm.audio.HeadphoneAlarmPlayer
 import com.headphonealarm.data.AlarmItem
+import com.headphonealarm.receiver.AlarmReceiver
 import com.headphonealarm.ui.ring.AlarmRingActivity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -33,7 +35,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import java.util.ArrayDeque
 
 /**
  * 响铃前台服务：承载音频播放、通知与自动超时。
@@ -44,10 +45,12 @@ class AlarmRingService : Service() {
     /** 暴露给响铃界面订阅的 UI 状态 */
     data class RingUiState(
         val alarmId: Long,
+        val session: Long,
         val timeText: String,
         val label: String,
         val statusText: String,
         val viaHeadphone: Boolean,
+        val playing: Boolean = false,
         val snoozeMinutes: Int,
         /** 音量渐强进度 0~1，用于界面展示爬升过程 */
         val volumeProgress: Float = 1f,
@@ -64,12 +67,8 @@ class AlarmRingService : Service() {
 
     private var alarm: AlarmItem? = null
     private var loadingAlarmId: Long? = null
-    private data class FireRequest(val id: Long, val isSnooze: Boolean, val snoozeAt: Long)
-    private data class QueuedFire(val request: FireRequest, val prepared: Deferred<AlarmItem?>)
-    private val queuedFires = ArrayDeque<QueuedFire>()
-    private var currentFire: FireRequest? = null
-    /** 触发记账独立于 Service 生命周期；同 ID 的后续触发必须等待它完成。 */
-    private var currentPrepared: Deferred<AlarmItem?>? = null
+    private val queuedFires = FireQueue()
+    private var session = 0L
     private var startJob: Job? = null
     private class SnoozeRequest(val alarmId: Long, var cancelled: Boolean = false)
     private var pendingSnooze: SnoozeRequest? = null
@@ -98,46 +97,18 @@ class AlarmRingService : Service() {
             ACTION_START -> {
                 val id = intent.getLongExtra(EXTRA_ALARM_ID, -1L)
                 val request = FireRequest(
-                    id, intent.getBooleanExtra(EXTRA_SNOOZE, false),
-                    intent.getLongExtra(EXTRA_SNOOZE_AT, 0L)
+                    id = id,
+                    isSnooze = intent.getBooleanExtra(EXTRA_SNOOZE, false),
+                    snoozeAt = intent.getLongExtra(EXTRA_SNOOZE_AT, 0L),
+                    regularGeneration = intent.getLongExtra(EXTRA_GENERATION, 0L)
                 )
+                // A stale delivery for an edited alarm must not swallow a newer valid one.
                 if (id <= 0) {
                     stopIfIdle(startId)
-                } else if (alarm?.id == id) {
-                    // 同 ID 的新普通触发也要记账：用户可能在响铃过程中修改了
-                    // 重复闹钟，新的触发不应因播放器正在响而丢失下次排程。
-                    // 不重复消费一次性闹钟，也不重启播放器/计时。
-                    if (request.isSnooze) {
-                        if (request != currentFire) app.consumeRedundantSnooze(id, request.snoozeAt)
-                    } else {
-                        app.recordAlarmFireById(id)
-                    }
-                } else if (loadingAlarmId == id && startJob?.isActive == true) {
-                    // Loading 中的第二次触发不能抢在原请求读盘前关闭一次性闹钟。
-                    if (request != currentFire) {
-                        currentPrepared?.invokeOnCompletion {
-                            if (request.isSnooze) app.consumeRedundantSnooze(id, request.snoozeAt)
-                            else app.recordAlarmFireById(id)
-                        }
-                    }
                 } else {
-                    val queued = queuedFires.firstOrNull { it.request.id == id }
-                    if (queued != null) {
-                        // 先前的排队读盘与触发记账必须完成，再处理同 ID 的第二次触发。
-                        // 否则第二次记账可能先关闭一次性闹钟，导致第一次不响。
-                        if (request != queued.request) {
-                            queued.prepared.invokeOnCompletion {
-                                if (request.isSnooze) app.consumeRedundantSnooze(id, request.snoozeAt)
-                                else app.recordAlarmFireById(id)
-                            }
-                        }
-                    } else if (currentFire != null) {
-                        // 不截断正在响的闹钟。提前完成下一次排程/贪睡消费，按触发顺序响铃。
-                        queuedFires.addLast(QueuedFire(request, app.prepareQueuedFire(id, request.isSnooze, request.snoozeAt)))
-                    } else {
-                        beginRinging(request)
-                    }
+                    queuedFires.offer(request, System.currentTimeMillis())?.let(::beginRinging)
                 }
+                if (wakeLock?.isHeld == true) AlarmReceiver.releaseBridgeWakeLock()
             }
             else -> stopIfIdle(startId)
         }
@@ -150,7 +121,6 @@ class AlarmRingService : Service() {
         // System destruction is not an explicit dismissal; the app-owned snooze must complete.
         pendingSnooze = null
         startJob?.cancel()
-        currentPrepared = null
         autoStopJob?.cancel()
         queuedFires.clear()
         player.release()
@@ -177,14 +147,17 @@ class AlarmRingService : Service() {
 
     // region 响铃流程
 
-    private fun beginRinging(request: FireRequest, prepared: Deferred<AlarmItem?>? = null) {
-        currentFire = request
+    private fun beginRinging(delivery: Delivery) {
+        val request = delivery.request
+        session = SystemClock.elapsedRealtimeNanos()
         loadingAlarmId = request.id
         // 读盘/触发记账由应用持有，即使服务在加载途中销毁也须完成下次排程。
-        val fire = prepared ?: app.prepareQueuedFire(request.id, request.isSnooze, request.snoozeAt)
-        currentPrepared = fire
+        val fire = app.prepareQueuedFire(
+            request.id, request.isSnooze, request.snoozeAt, request.regularGeneration, delivery.receivedAt
+        )
         _state.value = RingUiState(
             alarmId = request.id,
+            session = session,
             timeText = "",
             label = "",
             statusText = "正在准备闹钟…",
@@ -194,12 +167,11 @@ class AlarmRingService : Service() {
         )
         // 同步持锁并先进入前台；不能等待协程读盘，否则息屏时可能挂起或超 5 秒。
         acquireWakeLock()
-        val foregroundStarted = runCatching { startForegroundPlaceholder(request.id) }
+        val foregroundStarted = runCatching { startForegroundPlaceholder() }
             .onFailure { Log.e(TAG, "无法启动响铃前台服务 id=${request.id}，停止播放", it) }
             .isSuccess
         if (!foregroundStarted) {
-            // Deferred 属于 Application：已触发及排队闹钟仍会完成记账，
-            // 但通知不可用时不能继续读盘、播放或尝试逐个启动排队闹钟。
+            // 系统拒绝前台服务时，尚未出队的闹钟保留在存储中，供恢复排程时重试。
             dismiss(continueQueue = false)
             return
         }
@@ -210,29 +182,18 @@ class AlarmRingService : Service() {
         val alarmId = request.id
         startJob = scope.launch {
             try {
-                val fired = prepared.await()
-                // 编辑、手动禁用或删除应取消尚未开始的响铃；一次性闹钟
-                // 触发后的自动禁用及另一个触发消费贪睡令牌不应取消它。
-                val item = fired?.takeIf { snapshot ->
-                    val current = app.alarmRepository.getById(alarmId)
-                    current != null && (current.enabled || current.consumedByFire) &&
-                        current.copy(
-                            enabled = snapshot.enabled,
-                            consumedByFire = snapshot.consumedByFire,
-                            snoozedUntil = snapshot.snoozedUntil
-                        ) == snapshot
-                }
+                // 出队时在同一把锁内校验并消费。已经编辑、停用或删除的触发会返回空。
+                val item = prepared.await()
                 if (item == null) {
                     Log.w(TAG, "闹钟不存在、已禁用或贪睡已取消 id=$alarmId，服务退出")
                     if (loadingAlarmId == alarmId) dismiss()
                     return@launch
                 }
                 loadingAlarmId = null
-                currentPrepared = null
                 Log.i(
                     TAG,
                     "开始响铃 id=$alarmId headphoneOnly=${item.headphoneOnly} " +
-                        "noHeadphoneAction=${item.noHeadphoneAction} ringtone=${item.ringtoneUri}"
+                        "noHeadphoneAction=${item.noHeadphoneAction}"
                 )
                 alarm = item
                 volumeProgress = 1f
@@ -240,6 +201,7 @@ class AlarmRingService : Service() {
                 acquireWakeLock()
                 publish(item, "准备播放…", viaHeadphone = false, foreground = true)
 
+                AlarmRingActivity.launchFromAlarm(this@AlarmRingService, item.id)
                 player.start(
                     alarm = item,
                     onState = { state -> handlePlayerState(item, state) },
@@ -251,8 +213,8 @@ class AlarmRingService : Service() {
             } catch (error: Throwable) {
                 Log.e(TAG, "闹钟启动/记账失败 id=$alarmId", error)
                 if (alarm?.id == alarmId || loadingAlarmId == alarmId) {
-                    // 更新前台通知失败时不能让下一条排队闹钟在无前台保障下播放。
-                    dismiss(continueQueue = false)
+                    // 下一条触发会独立检查前台服务权限，一条数据异常不能丢弃整个队列。
+                    dismiss()
                 }
             }
         }
@@ -260,7 +222,7 @@ class AlarmRingService : Service() {
 
     private fun matchesCurrentAlarm(intent: Intent): Boolean {
         val id = intent.getLongExtra(EXTRA_ALARM_ID, -1L)
-        return id > 0 && (id == alarm?.id || id == loadingAlarmId)
+        return id == alarm?.id && intent.getLongExtra(EXTRA_SESSION, -1L) == session
     }
 
     /** 过期通知的操作不应重新启动一个永远不退出的空服务。 */
@@ -299,7 +261,7 @@ class AlarmRingService : Service() {
      * 按 1% 粒度节流，避免 20Hz 的回调把主线程刷爆。
      */
     private fun handleVolumeProgress(progress: Float) {
-        if (progress < 1f && progress - lastNotifiedVolume < VOLUME_UI_STEP) return
+        if (progress < 1f && progress >= lastNotifiedVolume && progress - lastNotifiedVolume < VOLUME_UI_STEP) return
         lastNotifiedVolume = progress
         volumeProgress = progress
         val current = _state.value ?: return
@@ -307,29 +269,18 @@ class AlarmRingService : Service() {
     }
 
     /** 占位前台通知，保证服务在 5 秒内进入前台状态 */
-    private fun startForegroundPlaceholder(alarmId: Long) {
-        val contentIntent = PendingIntent.getActivity(
-            this,
-            REQUEST_CONTENT,
-            Intent(this, AlarmRingActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-                .setData(Uri.parse("hpalarm://ring/$alarmId"))
-                .putExtra(EXTRA_ALARM_ID, alarmId),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val notification = NotificationCompat.Builder(this, AlarmApp.CHANNEL_RING)
+    private fun startForegroundPlaceholder() {
+        val notification = NotificationCompat.Builder(this, AlarmApp.CHANNEL_SERVICE)
             .setSmallIcon(R.drawable.ic_stat_alarm)
             .setContentTitle(getString(R.string.app_name))
             .setContentText("闹钟即将响起…")
             .setCategory(NotificationCompat.CATEGORY_ALARM)
-            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
             .setSilent(true)
-            .setContentIntent(contentIntent)
-            .setFullScreenIntent(contentIntent, true)
             .build()
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, foregroundServiceType())
+        ServiceCompat.startForeground(this, PREPARING_ID, notification, foregroundServiceType())
     }
 
     private fun foregroundServiceType(): Int =
@@ -347,18 +298,21 @@ class AlarmRingService : Service() {
     ) {
         _state.value = RingUiState(
             alarmId = item.id,
+            session = session,
             timeText = item.timeText(),
             label = item.label,
             statusText = status,
             viaHeadphone = viaHeadphone,
+            playing = player.currentState is HeadphoneAlarmPlayer.State.Playing,
             snoozeMinutes = item.snoozeMinutes,
             volumeProgress = volumeProgress,
             rampSeconds = item.volumeRampSeconds,
             maxVolumePercent = item.maxVolumePercent
         )
-        val notification = buildNotification(item, status)
+        val notification = buildNotification(item, status, foreground)
         if (foreground) {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, foregroundServiceType())
+            NotificationManagerCompat.from(this).cancel(PREPARING_ID)
         } else {
             // 通知权限被拒时显式跳过（Lint 要求），不中断响铃
             if (NotificationManagerCompat.from(this).areNotificationsEnabled()) {
@@ -388,19 +342,17 @@ class AlarmRingService : Service() {
         }
         startJob?.cancel()
         startJob = null
-        currentPrepared = null
         loadingAlarmId = null
-        currentFire = null
         alarm = null
         autoStopJob?.cancel()
         autoStopJob = null
         player.stop()
         if (!continueQueue) queuedFires.clear()
-        val next = queuedFires.pollFirst()
+        val next = queuedFires.advance()
         if (next != null) {
             // 保留前台身份；beginRinging 同步替换旧闹钟的界面状态和通知。
             releaseWakeLock()
-            beginRinging(next.request, next.prepared)
+            beginRinging(next)
             return
         }
         releaseWakeLock()
@@ -466,13 +418,13 @@ class AlarmRingService : Service() {
 
     // endregion
 
-    private fun buildNotification(item: AlarmItem, status: String): Notification {
+    private fun buildNotification(item: AlarmItem, status: String, foreground: Boolean): Notification {
         val contentIntent = PendingIntent.getActivity(
             this,
             REQUEST_CONTENT,
             Intent(this, AlarmRingActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-                .setData(Uri.parse("hpalarm://ring/${item.id}"))
+                .setData("hpalarm://ring/${item.id}".toUri())
                 .putExtra(EXTRA_ALARM_ID, item.id),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -493,6 +445,7 @@ class AlarmRingService : Service() {
             .setSilent(true)
             .setContentIntent(contentIntent)
             .setFullScreenIntent(contentIntent, true)
+            .setOnlyAlertOnce(!foreground)
             .addAction(0, "贪睡 ${item.snoozeMinutes} 分钟", servicePendingIntent(REQUEST_SNOOZE, ACTION_SNOOZE, item.id))
             .addAction(0, "关闭", servicePendingIntent(REQUEST_STOP, ACTION_STOP, item.id))
             .build()
@@ -503,7 +456,8 @@ class AlarmRingService : Service() {
             this,
             requestCode,
             Intent(this, AlarmRingService::class.java).setAction(action)
-                .setData(Uri.parse("hpalarm://ring/$alarmId/$action"))
+                .setData("hpalarm://ring/$alarmId/$session/$action".toUri())
+                .putExtra(EXTRA_SESSION, session)
                 .putExtra(EXTRA_ALARM_ID, alarmId),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -516,9 +470,12 @@ class AlarmRingService : Service() {
         const val EXTRA_ALARM_ID = "extra_alarm_id"
         const val EXTRA_SNOOZE = "extra_snooze"
         const val EXTRA_SNOOZE_AT = "extra_snooze_at"
+        private const val EXTRA_SESSION = "extra_ring_session"
+        private const val EXTRA_GENERATION = "extra_generation"
 
         private const val TAG = "AlarmRingService"
 
+        private const val PREPARING_ID = 0x1002
         private const val NOTIFICATION_ID = 0x1001
         private const val REQUEST_CONTENT = 0x2001
         private const val REQUEST_SNOOZE = 0x2002
@@ -536,12 +493,19 @@ class AlarmRingService : Service() {
         val state: StateFlow<RingUiState?> = _state.asStateFlow()
 
         /** True only if Android accepted a request to start the service. */
-        fun start(context: Context, alarmId: Long, isSnooze: Boolean = false, snoozeAt: Long = 0L): Boolean {
+        fun start(
+            context: Context,
+            alarmId: Long,
+            isSnooze: Boolean = false,
+            snoozeAt: Long = 0L,
+            regularGeneration: Long = 0L
+        ): Boolean {
             val intent = Intent(context, AlarmRingService::class.java)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_ALARM_ID, alarmId)
                 .putExtra(EXTRA_SNOOZE, isSnooze)
                 .putExtra(EXTRA_SNOOZE_AT, snoozeAt)
+                .putExtra(EXTRA_GENERATION, regularGeneration)
             // Android 12+ 后台启动前台服务受限；精确闹钟本应豁免，但部分 ROM 仍会拦截。
             val foregroundAccepted = runCatching { context.startForegroundService(intent) != null }
                 .onFailure { Log.e(TAG, "startForegroundService 失败 id=$alarmId，回退 startService", it) }
@@ -557,33 +521,18 @@ class AlarmRingService : Service() {
             return fallbackAccepted
         }
 
-        fun stop(context: Context, alarmId: Long) {
-            // 服务未运行时 startService 可能抛异常，界面已关闭即可忽略
-            runCatching {
-                context.startService(
-                    Intent(context, AlarmRingService::class.java).setAction(ACTION_STOP)
-                        .putExtra(EXTRA_ALARM_ID, alarmId)
-                )
-            }
-        }
+        fun stop(context: Context, current: RingUiState) = sendCommand(context, current, ACTION_STOP)
+        fun snooze(context: Context, current: RingUiState) = sendCommand(context, current, ACTION_SNOOZE)
+        fun boost(context: Context, current: RingUiState) = sendCommand(context, current, ACTION_BOOST)
 
-        fun snooze(context: Context, alarmId: Long) {
+        private fun sendCommand(context: Context, current: RingUiState, action: String) {
             runCatching {
                 context.startService(
-                    Intent(context, AlarmRingService::class.java).setAction(ACTION_SNOOZE)
-                        .putExtra(EXTRA_ALARM_ID, alarmId)
+                    Intent(context, AlarmRingService::class.java).setAction(action)
+                        .putExtra(EXTRA_ALARM_ID, current.alarmId)
+                        .putExtra(EXTRA_SESSION, current.session)
                 )
-            }
-        }
-
-        /** 响铃中用户点按“使用最大音量”：在服务内抬升媒体音量（服务已前台） */
-        fun boost(context: Context, alarmId: Long) {
-            runCatching {
-                context.startService(
-                    Intent(context, AlarmRingService::class.java).setAction(ACTION_BOOST)
-                        .putExtra(EXTRA_ALARM_ID, alarmId)
-                )
-            }
+            }.onFailure { Log.w(TAG, "响铃操作失败 action=$action", it) }
         }
     }
 }

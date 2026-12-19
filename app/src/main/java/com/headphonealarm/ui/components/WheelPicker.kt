@@ -16,7 +16,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -30,8 +30,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.drop
 import androidx.compose.runtime.snapshotFlow
 
 /**
@@ -62,7 +61,7 @@ fun WheelPicker(
     )
     val flingBehavior = rememberSnapFlingBehavior(lazyListState = listState)
 
-    val snappedIndex by remember {
+    val snappedIndex by remember(listState, itemHeightPx) {
         derivedStateOf {
             val base = listState.firstVisibleItemIndex
             if (listState.firstVisibleItemScrollOffset > itemHeightPx / 2f) base + 1 else base
@@ -71,24 +70,24 @@ fun WheelPicker(
 
     /** 程序化滚动（外部同步）期间挂起通知，避免 onSelected 回环打断动画 */
     val isProgrammaticScroll = remember { mutableStateOf(false) }
+    val currentOnSelected by rememberUpdatedState(onSelected)
 
     // 用户滚动 -> 向外通知（程序化同步期间不通知，否则会形成回环）：
     // 外部值变化 -> animateScrollToItem -> 滚动途中每跨一项触发 onSelected ->
     // 外部 state 被改成途中值 -> LaunchedEffect(selectedIndex) 重启并取消动画 -> 卡在中间
-    LaunchedEffect(listState, itemHeightPx) {
-        snapshotFlow { snappedIndex }
-            .distinctUntilChanged()
-            .map { it.coerceIn(items.indices) }
+    LaunchedEffect(listState, itemHeightPx, items.size, haptics) {
+        snapshotFlow { snappedIndex.coerceIn(items.indices) }
+            .drop(1) // Initial or restored scroll position isn't a user selection.
             .collect { index ->
                 if (!isProgrammaticScroll.value) {
                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onSelected(index)
+                    currentOnSelected(index)
                 }
             }
     }
 
     // 外部值变化 -> 同步滚动
-    LaunchedEffect(selectedIndex) {
+    LaunchedEffect(selectedIndex, items.size, itemHeightPx) {
         val target = selectedIndex.coerceIn(items.indices)
         if (snappedIndex != target) {
             isProgrammaticScroll.value = true
@@ -164,9 +163,7 @@ fun TimeWheel(
 ) {
     val hours = remember { (0..23).map { "%02d".format(it) } }
     val minutes = remember(minuteStep) { (0..59 step minuteStep).map { "%02d".format(it) } }
-    val minuteIndex = remember(minute) {
-        (minute - minute % minuteStep) / minuteStep
-    }
+    val minuteIndex = minute / minuteStep
 
     androidx.compose.foundation.layout.Row(
         modifier = modifier,

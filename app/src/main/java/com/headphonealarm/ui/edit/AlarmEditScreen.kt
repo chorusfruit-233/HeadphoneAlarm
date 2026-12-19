@@ -56,11 +56,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,6 +70,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -504,8 +503,8 @@ fun AlarmEditScreen(
         onBack()
     }
 
-    DisposableEffect(Unit) {
-        onDispose { viewModel.stopPreview() }
+    LifecycleStartEffect(viewModel) {
+        onStopOrDispose { viewModel.stopPreview() }
     }
 }
 
@@ -861,7 +860,10 @@ class AlarmEditViewModel(
     /** 把试听过程中的异常/等待状态显示出来，避免"点了没反应" */
     private fun reportPreviewState(state: HeadphoneAlarmPlayer.State) {
         _message.value = when (state) {
-            is HeadphoneAlarmPlayer.State.Failed -> "试听失败：${state.reason}"
+            is HeadphoneAlarmPlayer.State.Failed -> {
+                stopPreview()
+                "试听失败：${state.reason}"
+            }
             is HeadphoneAlarmPlayer.State.WaitingHeadphone ->
                 "未检测到耳机，试听不会外放：${state.reason}"
             is HeadphoneAlarmPlayer.State.Playing -> null

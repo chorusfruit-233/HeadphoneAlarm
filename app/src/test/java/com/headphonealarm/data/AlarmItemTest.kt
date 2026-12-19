@@ -3,6 +3,8 @@ package com.headphonealarm.data
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Test
 import java.time.Instant
 import java.util.Calendar
@@ -213,6 +215,61 @@ class AlarmItemTest {
         assertNull(disabled.activeSnoozeTime(now))
         assertNull(disabled.snoozeTriggerTime(now))
         assertNull(disabled.nextScheduledTime(now))
+    }
+
+    @Test
+    fun editingOrDisablingAndReenablingRejectsAnOlderDelivery() {
+        val now = at(2026, Calendar.SEPTEMBER, 20, 8, 0)
+        val scheduled = alarm(9, 0).copy(enabled = true).newRegularSchedule(now)
+        val edited = scheduled.copy(hour = 10).newRegularSchedule(now)
+        assertNull(edited.afterRegularFire(scheduled.regularGeneration, now))
+        val disabled = edited.copy(enabled = false).newRegularSchedule(now)
+        val reenabled = disabled.copy(enabled = true).newRegularSchedule(now)
+        assertNull(reenabled.afterRegularFire(edited.regularGeneration, now))
+        val fired = reenabled.afterRegularFire(reenabled.regularGeneration, reenabled.regularAt!!)!!
+        assertTrue(fired.consumedByFire)
+        assertFalse(fired.enabled)
+        assertNull(fired.regularAt)
+        assertNull(fired.afterRegularFire(reenabled.regularGeneration, now))
+    }
+
+    @Test
+    fun restoreKeepsRecentlyDueGenerationUntilConsumed() {
+        val now = at(2026, Calendar.SEPTEMBER, 20, 8, 0)
+        val due = at(2026, Calendar.SEPTEMBER, 20, 9, 0)
+        val repeat = alarm(9, 0, setOf(7)).copy(enabled = true).newRegularSchedule(now)
+        val resumed = repeat.restoreRegular(due + 30_000, wallClockChanged = false)
+        assertEquals(repeat, resumed)
+        assertEquals(due, resumed.nextScheduledTime(due + 30_000))
+        val next = resumed.afterRegularFire(resumed.regularGeneration, due + 30_000)!!
+        assertEquals(at(2026, Calendar.SEPTEMBER, 27, 9, 0), next.regularAt)
+        assertNull(next.afterRegularFire(resumed.regularGeneration, due + 35_000))
+        assertEquals(next, next.restoreRegular(due + 35_000, wallClockChanged = false))
+    }
+
+    @Test
+    fun clockChangeOrLongOfflineIntervalInvalidatesSupersededGeneration() {
+        val before = at(2026, Calendar.SEPTEMBER, 20, 8, 0)
+        val due = at(2026, Calendar.SEPTEMBER, 20, 9, 0)
+        val alarm = alarm(9, 0).copy(enabled = true).newRegularSchedule(before)
+        val expected = at(2026, Calendar.SEPTEMBER, 21, 9, 0)
+        val changed = alarm.restoreRegular(due + 30_000, wallClockChanged = true)
+        val expired = alarm.restoreRegular(due + AlarmItem.SNOOZE_RECOVERY_GRACE_MS + 1, wallClockChanged = false)
+        assertEquals(expected, changed.regularAt)
+        assertEquals(changed, expired)
+        assertNull(changed.afterRegularFire(alarm.regularGeneration, due + 30_000))
+    }
+
+    @Test
+    fun olderRowsContinueToAcceptLegacyBroadcastsUntilEditedOrFired() {
+        val old = kotlinx.serialization.json.Json.decodeFromString<AlarmItem>(
+            """{"id":42,"hour":9,"minute":0,"enabled":true}"""
+        )
+        val before = at(2026, Calendar.SEPTEMBER, 20, 8, 0)
+        val migrated = old.restoreRegular(before, wallClockChanged = false)
+        assertEquals(0L, migrated.regularGeneration)
+        assertEquals(at(2026, Calendar.SEPTEMBER, 20, 9, 0), migrated.regularAt)
+        assertTrue(migrated.afterRegularFire(0L, migrated.regularAt!!)!!.consumedByFire)
     }
 
     // endregion

@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Saved alarm URIs resolve these names dynamically after upgrades. -->
+<resources xmlns:tools="http://schemas.android.com/tools" tools:keep="@raw/tone_*" />

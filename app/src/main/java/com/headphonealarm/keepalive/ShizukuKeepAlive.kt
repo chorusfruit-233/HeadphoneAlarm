@@ -1,5 +1,6 @@
 package com.headphonealarm.keepalive
 
+import com.headphonealarm.BuildConfig
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -15,6 +16,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -43,6 +45,7 @@ class ShizukuKeepAlive(private val context: Context, private val settings: Setti
     private val mutableState = MutableStateFlow(KeepAliveState())
     val state = mutableState.asStateFlow()
     private var uiVisible = false
+    private var settingsObserver: Job? = null
 
     init {
         Shizuku.addBinderReceivedListenerSticky {
@@ -57,10 +60,15 @@ class ShizukuKeepAlive(private val context: Context, private val settings: Setti
             }
         }
         refresh()
-        scope.launch {
+        observeSettings()
+    }
+
+    private fun observeSettings() {
+        if (settingsObserver?.isActive == true) return
+        settingsObserver = scope.launch {
             try {
                 settings.keepAliveEnabled.collect { enabled ->
-                    mutableState.update { it.copy(keepAliveEnabled = enabled) }
+                    mutableState.update { it.copy(keepAliveEnabled = enabled, keepAliveSaveFailed = false) }
                     startWatchdogIfRequested()
                 }
             } catch (error: IOException) {
@@ -74,6 +82,8 @@ class ShizukuKeepAlive(private val context: Context, private val settings: Setti
         uiVisible = visible
         if (visible) {
             refresh()
+            // DataStore may have been temporarily unavailable, e.g. before the user unlocked.
+            observeSettings()
             startWatchdogIfRequested()
         }
     }
@@ -170,7 +180,7 @@ class ShizukuKeepAlive(private val context: Context, private val settings: Setti
     private suspend fun changeExemption(enabled: Boolean): Boolean {
         val args = Shizuku.UserServiceArgs(ComponentName(context, BatteryExemptionService::class.java))
             .processNameSuffix("battery_exemption")
-            .version(1)
+            .version(BuildConfig.VERSION_CODE)
             .daemon(false)
         val service = CompletableDeferred<IBatteryExemptionService>()
         val connection = object : ServiceConnection {

@@ -1,38 +1,38 @@
 package com.headphonealarm.audio
 
-/**
- * Only restore a media volume that this player demonstrably changed on the same output route.
- * A system clamp, a failed write, a user volume-key press or a route switch must not cause an
- * unconditional write of a stale volume to the currently active device.
- */
+/** Tracks a temporary change to the active headphone output's media volume. */
 internal class MediaVolumeOverride {
-    private var original: Int? = null
-    private var applied: Int? = null
-    private var routeId: Int? = null
+    private data class Boost(val route: Int, val original: Int, val applied: Int)
+
+    private var boost: Boost? = null
+
+    fun clear() {
+        boost = null
+    }
 
     fun observe(current: Int, route: Int) {
-        if (routeId != route || (applied != null && applied != current)) clear()
+        val previous = boost ?: return
+        if (route != previous.route || current != previous.applied) clear()
     }
 
-    /** Call only after a successful OS write and a readback on the same output route. */
+    /** Record the readback of a successful write after verifying the active output. */
     fun recordIncrease(before: Int, after: Int, route: Int) {
-        if (after <= before) return
-        if (routeId != route) clear()
-        if (original == null) original = before
-        applied = after
-        routeId = route
+        observe(before, route)
+        if (after > before) {
+            boost = Boost(route, boost?.original ?: before, after)
+        } else {
+            observe(after, route)
+        }
     }
 
-    /** Returns the old volume only while the last applied level still owns this output. */
-    fun takeRestoration(current: Int?, route: Int?): Int? {
-        val restore = if (route != null && route == routeId && current == applied) original else null
+    /**
+     * Android's stream volume getter and setter target the active output. Recheck the route
+     * after reading its volume so that a disconnect during that read cancels the restoration.
+     */
+    fun restoreIfOwned(currentRoute: () -> Int?, readVolume: () -> Int?, restore: (Int) -> Unit) {
+        val previous = boost ?: return
         clear()
-        return restore
-    }
-
-    private fun clear() {
-        original = null
-        applied = null
-        routeId = null
+        if (currentRoute() != previous.route || readVolume() != previous.applied) return
+        if (currentRoute() == previous.route) restore(previous.original)
     }
 }

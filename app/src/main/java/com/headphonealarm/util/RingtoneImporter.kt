@@ -2,6 +2,7 @@ package com.headphonealarm.util
 
 import android.content.Context
 import android.net.Uri
+import androidx.core.net.toUri
 import java.io.File
 
 /**
@@ -81,7 +82,7 @@ object RingtoneImporter {
     }
 
     private fun ownedFile(context: Context, pathOrUri: String): File? {
-        val uri = Uri.parse(pathOrUri)
+        val uri = pathOrUri.toUri()
         if (uri.scheme != null && uri.scheme != "file") return null
         if (!uri.authority.isNullOrEmpty()) return null
         val path = if (uri.scheme == "file") uri.path else pathOrUri

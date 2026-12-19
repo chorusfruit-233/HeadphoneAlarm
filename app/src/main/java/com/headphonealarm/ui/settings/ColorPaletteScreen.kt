@@ -40,6 +40,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.headphonealarm.AlarmApp
@@ -222,7 +223,7 @@ private fun MiuixModePicker(mode: ColorMode, onSelect: (ColorMode) -> Unit) {
     BoxWithConstraints(Modifier.fillMaxWidth().height(42.dp)) {
         val width = (maxWidth - gap * (options.size - 1)) / options.size
         val offset by animateDpAsState((width + gap) * index, label = "themeMode")
-        Spacer(Modifier.offset(x = offset).width(width).fillMaxHeight().background(colors.surface, curve))
+        Spacer(Modifier.offset { IntOffset(offset.roundToPx(), 0) }.width(width).fillMaxHeight().background(colors.surface, curve))
         Row(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(gap)) {
             options.forEachIndexed { i, option ->
                 val selected = index == i

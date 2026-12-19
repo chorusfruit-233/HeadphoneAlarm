@@ -28,11 +28,11 @@ Android 的 `setPreferredDevice` 只是「偏好」而非「强制」，系统�
 | 层级 | 手段 | 作用 |
 | --- | --- | --- |
 | 1 | 耳机模式播放前必须存在耳机设备 | 没有可识别的耳机就不创建音频流，避免误外放 |
-| 2 | `setPreferredDevice` 多次声明 | 在 `prepare` 前后、`start` 前以及每次路由变化后重复声明偏好 |
+| 2 | `setPreferredDevice` 多次声明 | 在准备音频和播放前指定耳机，路由不安全时重试，稳定播放时不重复提交 |
 | 3 | 静音启动 + 路由确认后出声 | 播放开始时增益为 0，只有巡检确认实际输出确实是耳机后才开始出声 |
-| 4 | 600ms 路由巡检 + 插拔回调 | 每 600ms 校验 `getRoutedDevice()`，配合 `AudioDeviceCallback` 与 `ACTION_AUDIO_BECOMING_NOISY` 广播，一旦输出落到非耳机设备立即静音 |
+| 4 | 600ms 路由巡检 + 插拔回调 | 监听音频路由、设备插拔与 `ACTION_AUDIO_BECOMING_NOISY` 广播，每 600ms 额外复查一次。发现路由不安全时静音 |
 
-巡检中对「蓝牙建链延迟」「唤醒瞬时抖动」做了宽限期与连续确认处理，避免误杀导致提示闪烁。
+Android 16 及以上会核对所有实际输出设备。只要同时输出到扬声器，或任一输出已断开，播放器就会静音。Android 9 至 15 只能核对系统报告的单个路由。Android 8 无法核实播放器路由，选择仅耳机播放且检测到耳机时仍会保持静音。
 
 ### 耳机识别
 
@@ -59,7 +59,7 @@ Android 的 `setPreferredDevice` 只是「偏好」而非「强制」，系统�
 
 百分比配置同样按感知（dB）换算成播放器增益：`gain = 10^((p-1)·40/20)`。若把「20%」直接当作线性增益 0.2 使用，实际只衰减约 14dB，听感依然很响；经过 dB 映射后，「上限 20%」的听感才与把系统音量条拉到 20% 相当。
 
-响铃走耳机（媒体流）期间，系统媒体音量会被临时抬到最大、结束后恢复原值。实际听感响度 = 媒体音量 × 播放器增益，若媒体音量停留在平时听歌的水平，渐强会被它封顶、「上限 50% 以上」的设置无法实现；抬满之后闹钟响度才完全由音量上限百分比决定。期间看到音量条被拉满是正常现象，耳机里的实际响度仍由百分比控制。
+仅在确认输出到单个耳机后，应用才会尝试临时提高系统媒体音量。停止时，若仍连接同一耳机且音量保持在应用设置的值，会恢复之前的音量。手动调节过音量、系统限制导致音量改变或切换设备时，会保留当前值。耳机播放期间可点「立即升至设定音量」跳过渐强。系统听力保护仍然生效。
 
 渐强起点（1%~30%）、渐强时长（0~120 秒）、音量上限（20%~100%，默认 85%）均可逐条配置。
 
@@ -77,15 +77,17 @@ Android 的 `setPreferredDevice` 只是「偏好」而非「强制」，系统�
 - 可继续使用极光、赛博朋克、安卓原生、动漫、海洋、森林六套经典主题
 - 「设置 → 后台保活」分别提供 Shizuku 强制保活和电池优化豁免开关
 - 全屏响铃界面：锁屏直接展示，显示音量渐强进度条，提供贪睡与关闭按钮
-- 开机 / 应用更新 / 系统时间或时区变化后自动重排全部闹钟
-- 「使用最大音量」按钮：响铃时用户点按后重新抬升媒体音量（Android 的媒体音量安全保护会监听耳机实际输出分贝并自动压低，App 无法用 API 绕过，只能在用户真实点击后重新抬升）
+- 开机、应用更新、恢复精确闹钟权限以及系统时间或时区变化后自动重排闹钟
+- 已记录触发时间的普通闹钟和贪睡，在恢复排程时可补响最近 10 分钟内错过的提醒。手动改时间或切换时区时，普通闹钟按新的本地时间重新计算
+- 多个提醒同时到达时依次响铃。编辑、停用、删除后，旧的广播和通知操作不能误触发新闹钟
+- 异步准备铃声，自选音频无法准备时按顺序尝试系统闹钟铃声和内置「晨曦」
 
 ## 技术栈
 
 - **Kotlin 2.2.21** + **Jetpack Compose**（BOM 2025.10.01、Material 3、Miuix 和 MaterialKolor）
 - **Navigation Compose** 单 Activity 架构
 - **DataStore Preferences** + **kotlinx.serialization** 做轻量持久化（整表 JSON 存储，读多写少，避免引入数据库层）
-- **AlarmManager.setAlarmClock** 精确闹钟，无权限时退化为 `set(RTC_WAKEUP)`
+- **AlarmManager.setAlarmClock** 精确闹钟，无权限时使用非精确的 `setAndAllowWhileIdle(RTC_WAKEUP, …)`，系统可能延迟投递
 - **前台服务**（`mediaPlayback` 类型）承载播放与通知，响铃期间持有 `PARTIAL_WAKE_LOCK`
 - **Shizuku UserService** 在独立进程监测应用进程退出，并在系统回收应用后恢复前台服务和闹钟排程
 
@@ -134,11 +136,18 @@ echo "sdk.dir=/path/to/Android/Sdk" > local.properties
 # 构建 Debug 包
 ./gradlew :app:assembleDebug
 
-# 构建 Release 包
-./gradlew :app:assembleRelease
+# 运行回归测试和静态检查，构建开启 R8 与资源压缩的 Release 包
+./gradlew :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease
+
+# 需要保留已有安装时，额外构建可共存的预览包
+./gradlew :app:assemblePreview
 ```
 
-Release APK 位于 `app/build/outputs/apk/release/app-release.apk`，使用当前构建环境的 Debug 签名。覆盖安装需要与已有 APK 的签名一致。
+Release APK 位于 `app/build/outputs/apk/release/app-release.apk`，使用当前构建环境的 Debug 签名。覆盖安装需要与已有 APK 的签名一致。请妥善备份本机的 `~/.android/debug.keystore`，不要将私钥提交到仓库。
+
+**签名兼容性**　v1.3.0 预发布包使用新的 Debug 证书，与 v1.2.0 公开版不兼容。已有旧版时请选择以 `-preview.apk` 结尾的「耳机闹钟·预览」。其包名为 `com.headphonealarm.preview`，可与旧版共存。两者的闹钟、设置和授权相互独立，请避免设置两份相同的闹钟。卸载原应用会删除本地闹钟、设置和导入的铃声。
+
+两种安装包构建完成后，将 Android SDK 的 `build-tools/35.0.0` 加入 `PATH`，运行 `python3 tools/verify_release.py`。脚本会核对包名、版本号、可调试标志、签名、Shizuku 服务类名和内置铃声，并打印两个 APK 的 SHA-256。它默认使用 v1.3.0 预发布证书指纹。自行构建时可以通过 `--certificate` 指定自己的预期证书 SHA-256。
 
 如需重新生成内置铃声：
 
@@ -163,7 +172,7 @@ python tools/generate_tones.py
 
 应用进程被系统回收后，Shizuku 守护服务会启动耳机闹钟的前台服务并恢复排程。若在系统中主动停止应用，重新打开耳机闹钟后可恢复守护。Shizuku 停止运行时，守护也会停止。
 
-**关于音量**：Android 的「媒体音量安全 / 降低过大音量」会监听耳机实际输出分贝并自动压低，这是系统级行为，App 无法用 API 绕过。若响铃音量被系统压低，需在系统「声音」设置中关闭该保护。
+Android 的听力保护可能限制耳机音量。建议先在清醒时试听，选择舒适的渐强时长和音量上限。
 
 ## 已知限制
 
